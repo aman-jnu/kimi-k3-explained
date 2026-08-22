@@ -1,0 +1,11 @@
+# Build intermediates
+index.pre-assembly.html
+TurboQuant/index.pre-assembly.html
+
+# Source material (not used by the site itself)
+*.pdf
+*.txt
+
+# OS junk
+Thumbs.db
+.DS_Store

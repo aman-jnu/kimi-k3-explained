@@ -1,0 +1,226 @@
+<!-- ================= CH 09 LOWER BOUNDS ================= -->
+<section class="chapter" id="ch-lowerbound" data-title="Lower bounds — how close to perfect can anyone get">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 09</span><span>Theory · the cosmic speed limit</span></div>
+    <h2 class="chap-title">Lower bounds — how close to perfect can anyone get?</h2>
+    <p class="lede">Chapters 05 and 08 proved TurboQuant loses at most \(2.72 \cdot 4^{-b}\). This chapter proves nobody — learned, data-dependent, or hypothetical — loses less than \(4^{-b}\). The gap between those two sentences is a constant, and constants are where theory ends.</p>
+  </div>
+
+  <div class="prose">
+    <h3>Why an upper bound alone proves nothing</h3>
+    <p>An upper bound is a promise about one algorithm: <em>this method</em> loses at most this much. It leaves open the possibility that a better method loses far less — so "near-optimal" is unverifiable marketing until a matching lower bound exists. That is what Theorem 3 supplies: for <strong>every</strong> quantizer \(Q : \mathbb{S}^{d-1} \to \{0,1\}^{bd}\) — trained or oblivious, offline-calibrated or streaming, polynomial-time or exponential-time — there is an input it reconstructs with MSE at least \(4^{-b}\). Upper and lower bound now sandwich the MSE truth inside a factor of \(\frac{\sqrt{3}\,\pi}{2} \approx 2.72\), and the bit-width dependence \(4^{-b}\) is identical on both sides (the inner-product floor gets its own constant via the pigeonhole step below).</p>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Two claims, two directions. Upper bound: "no one using <strong>this</strong> tool does worse than X." Lower bound: "<strong>everyone imaginable</strong> does at least Y." When X and Y differ by a small constant factor, the problem is solved in the only sense that matters — further effort can shave the constant, never the trend.</p>
+    </div>
+
+    <div class="analogy">
+      <span class="tag">Analogy · land-speed record vs the speed of light</span>
+      <p>A land-speed record is an upper bound: how fast <em>someone has</em> gone. The speed of light is a lower bound: how fast <em>anyone can</em> go. Record-holders can improve forever and \(c\) never budges; the record is only interesting once it presses against the physical limit. TurboQuant's guarantee is a record run at \(1/2.72 \approx 37\%\) of the "light speed" of quantization at every bit-width — and within \(1.45\times\) of it at 1 bit. The remaining gap is engineering headroom, not physics.</p>
+    </div>
+
+    <h3>Theorem 3 — what is claimed, exactly</h3>
+    <div class="mathblock">
+      <div class="mtitle">Theorem 3 · lower bound on the best achievable distortion</div>
+      \[ \text{For any randomized quantizer } Q : \mathbb{S}^{d-1} \to \{0,1\}^{bd} \text{ and reconstruction map } Q^{-1}: \]
+      \[ D_{\mathrm{mse}}(Q) := \mathbb{E}_Q\!\left[\bigl\|x - Q^{-1}(Q(x))\bigr\|_2^2\right] \;\ge\; \frac{1}{4^{\,b}} \qquad\text{for some hard } x \in \mathbb{S}^{d-1} \]
+      \[ D_{\mathrm{prod}}(Q) := \mathbb{E}_Q\!\left[\bigl|\langle y,x\rangle - \langle y, Q^{-1}(Q(x))\rangle\bigr|^2\right] \;\ge\; \frac{1}{d}\cdot\frac{1}{4^{\,b}} \qquad\text{for some hard } y \in \mathbb{S}^{d-1} \]
+      <p class="eq-note">Expectations are over the quantizer's internal randomness only — the input is adversarial. For general \(y\) the floor scales as \(\|y\|_2^2 \cdot 4^{-b}/d\), matching the shape of the Theorem 2 upper bound. Note what is <b>absent</b> from the hypotheses: no data distribution, no training budget, no computational limit. The only assumption is the output size: \(bd\) bits.</p>
+    </div>
+
+    <h3>The proof architecture: swap who is allowed to be random</h3>
+    <p>A direct attack fails immediately: we must reason about randomized algorithms on worst-case inputs, and randomness entangles the adversary's choice with the algorithm's coins. The proof detangles them in two steps.</p>
+
+    <h4>Step 1 · Yao's minimax principle — trade worst-case inputs for random inputs</h4>
+    <div class="mathblock">
+      <div class="mtitle">Yao's minimax principle · quantifier swap</div>
+      \[ \underbrace{\;\min_{Q\ \mathrm{randomized}}\ \max_{x \in \mathbb{S}^{d-1}} \mathbb{E}\bigl[\mathrm{err}(Q, x)\bigr]\;}_{\text{our setting: random algorithm, worst input}} \;\;\ge\;\; \underbrace{\;\max_{p_X}\ \min_{Q\ \mathrm{deterministic}}\; \underset{x \sim p_X}{\mathbb{E}}\bigl[\mathrm{err}(Q, x)\bigr]\;}_{\text{easier: fixed algorithm, random input}} \]
+      <p class="eq-note">To lower-bound the left side it suffices to exhibit <b>one</b> hard distribution \(p_X\) and prove that <b>every deterministic</b> quantizer suffers expected error \(\ge L\) under it. Then \(L\) bounds the original randomized-worst-case quantity too.</p>
+    </div>
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <p>Read it as a defense strategy. You cannot analyze every possible randomized opponent on every possible input. Instead you pick a single nasty traffic pattern (\(p_X\)) and argue that even a fixed, non-random defense fumbles it. Any adaptive opponent does at least as badly overall — that is the whole content of the swap.</p>
+    </div>
+    <details class="derive lvl lvl-phd"><summary>Researcher mode · why the swap holds (the direction that matters)</summary><div class="body">
+      <p>Fix any input distribution \(p_X\). A randomized quantizer \(Q\) is a probability distribution over deterministic quantizers (its coin flips select one). Hence its expected error under \(p_X\) is an average over deterministic quantizers' errors under \(p_X\), and an average is never below the minimum:</p>
+      \[ \underset{Q\ \mathrm{randomized}}{\min}\; \underset{x \sim p_X}{\mathbb{E}}\bigl[\mathrm{err}\bigr] \;=\; \underset{Q\ \mathrm{randomized}}{\min}\; \underset{\mathrm{coins}}{\mathbb{E}}\Bigl[\, \underset{x \sim p_X}{\mathbb{E}}\bigl[\mathrm{err}(Q_{\mathrm{coins}}, x)\bigr] \Bigr] \;\ge\; \min_{Q\ \mathrm{det}}\; \underset{x \sim p_X}{\mathbb{E}}\bigl[\mathrm{err}(Q, x)\bigr]. \]
+      <p>The left side of Yao's inequality maximizes over inputs \(x\), which dominates any fixed \(p_X\)-average; maximizing the right side over \(p_X\) then gives the stated inequality. Crucially, only the "\(\ge\)" direction is needed for a lower bound: a floor for deterministic-quantizers-on-a-distribution lifts to randomized-quantizers-on-worst-case-inputs.</p>
+    </div></details>
+
+    <h4>Step 2 · the hard distribution: uniform on the sphere</h4>
+    <p>Choose \(p_X\) = uniform on \(\mathbb{S}^{d-1}\). Three reasons this is the right adversary. It is <strong>rotation-invariant</strong> — no direction is special, so a quantizer cannot exploit structure the way a learned codebook exploits data clusters. It is <strong>maximally spread</strong> — mass sits everywhere on the manifold, so no codebook of \(2^{bd}\) cells can cover it with small diameter everywhere. And it is <strong>computable</strong> — it is exactly the source whose distortion-rate function Shannon's theory pins down (Lemma 1 from Ch. 03 is the same object wearing its coordinate hat). The problem becomes: what is the least MSE achievable by anything that sees only \(B \le bd\) bits about \(x\)?</p>
+
+    <h3>The Shannon lower bound, assembled</h3>
+    <p>Shannon's lossy source coding theorem answers via the <strong>distortion-rate function</strong>: the infimum of expected distortion over <em>any</em> information-constrained reconstruction, not just implementable quantizers.</p>
+    <div class="mathblock">
+      <div class="mtitle">Distortion-rate function</div>
+      \[ D(p_X, B) \;:=\; \inf\Bigl\{\; \mathbb{E}\bigl[\|x - y\|_2^2\bigr] \;:\; I(x;y) \le B \;\Bigr\} \]
+      <p class="eq-note">The infimum ranges over all joint laws of the source \(x \sim p_X\) and a reconstruction random vector \(y \in \mathbb{R}^d\) whose <b>mutual information</b> \(I(x;y)\) is at most \(B\) bits. This is a relaxation: \(y\) need not come from any real algorithm.</p>
+    </div>
+    <p>Why is relaxing legitimate for a lower bound? Because every real scheme participates in the infimum: a quantizer with \(B\)-bit output satisfies \(I(x;\,Q(x)) \le H(Q(x)) \le B\), and its reconstruction \(y = Q^{-1}(Q(x))\) is a function of \(Q(x)\). So the best real distortion is one point in the set being minimized — the relaxation can only be smaller. Bound the relaxation and you have bounded everything.</p>
+
+    <div class="mathblock">
+      <div class="mtitle">Lemma 2 · Shannon lower bound (general source)</div>
+      \[ D(p_X, B) \;\ge\; \frac{d}{2\pi e}\cdot 2^{\frac{2}{d}\left(h(x) \,-\, B\right)} \]
+      <p class="eq-note">\(h(x)\) is the differential entropy of the source. A classic consequence of the lossy coding theorem, obtained via a <b>backward Gaussian test channel</b> — derivation below (full proof: Cover &amp; Thomas [14]).</p>
+    </div>
+    <details class="derive lvl lvl-phd"><summary>Researcher mode · the backward Gaussian test channel</summary><div class="body">
+      <p>Fix any source-reconstruction pair achieving distortion \(\bar{D} = \mathbb{E}\|x-y\|^2\) with \(I(x;y) \le B\). Run the channel <em>backwards</em>: regard \(x\) as the output of a Gaussian channel with input \(y\) and noise \(z \perp y\), \(z \sim \mathcal{N}(0, \sigma^2 I_d)\) calibrated so \(\mathbb{E}\|z\|^2 = \bar{D}\). Three standard facts combine:</p>
+      <ul>
+        <li><strong>Entropy power / max-entropy:</strong> among distributions with fixed second moment, Gaussian has the largest entropy, so \(h(z) \le \frac{d}{2}\log\!\bigl(2\pi e\,\bar{D}/d\bigr)\).</li>
+        <li><strong>Conditioning reduces entropy:</strong> \(h(x \mid y) = h(x - y \mid y) = h(z)\) by construction of the backward channel.</li>
+        <li><strong>Mutual information identity:</strong> \(I(x;y) = h(x) - h(x\mid y)\).</li>
+      </ul>
+      <p>Chaining them: \(B \ge I(x;y) = h(x) - h(z) \ge h(x) - \frac{d}{2}\log\!\bigl(2\pi e\,\bar{D}/d\bigr)\). Rearranging,</p>
+      \[ \bar{D} \;\ge\; \frac{d}{2\pi e}\cdot 2^{\frac{2}{d}\left(h(x) - B\right)}. \]
+      <p>Intuition: the \(d/(2\pi e)\) prefactor is the entropy of a degree of freedom worth of Gaussian noise at average squared error \(\bar{D}/d\) — information theory charging you exactly for the noise you must tolerate per coordinate.</p>
+    </div></details>
+
+    <div class="mathblock">
+      <div class="mtitle">Lemma 3 · SLB for the uniform law on the sphere</div>
+      \[ h(x) = \log A_d, \qquad A_d = \frac{2\pi^{d/2}}{\Gamma(d/2)} \;\ge\; \Bigl(\frac{2\pi e}{d}\Bigr)^{d/2}\sqrt{\frac{2d}{\pi}}\;\bigl(1 - O(1/d)\bigr) \]
+      \[ D(B) \;\ge\; \frac{d}{2\pi e}\, A_d^{2/d}\, 2^{-2B/d} \;\gtrsim\; \frac{d}{2\pi e}\cdot\frac{2\pi e}{d}\cdot 2^{-2B/d} \;=\; 2^{-2B/d} \]
+      <p class="eq-note">\(A_d\) is the surface area of \(\mathbb{S}^{d-1}\); the entropy of the uniform law on it is \(\log A_d\) (base-2 log, matching the bit budget \(B\)). Stirling's approximation to \(\Gamma\) supplies the second display; the leftover factors \((2d/\pi)^{1/d}\) and \((1-O(1/d))^{2/d}\) both tend to \(1\), so the sphere's geometry and the Gaussian prefactor cancel <b>exactly</b>.</p>
+    </div>
+    <details class="derive lvl lvl-phd"><summary>Researcher mode · Stirling, done honestly</summary><div class="body">
+      <p>Stirling in the form \(\Gamma(z) = \sqrt{2\pi}\, z^{z - 1/2} e^{-z}\bigl(1 + O(1/z)\bigr)\) with \(z = d/2\) gives</p>
+      \[ \Gamma(d/2) = \sqrt{2\pi}\,\Bigl(\frac{d}{2}\Bigr)^{\frac{d-1}{2}} e^{-d/2}\bigl(1 + O(1/d)\bigr) \quad\Longrightarrow\quad A_d = \frac{2\pi^{d/2}}{\Gamma(d/2)} = \Bigl(\frac{2\pi e}{d}\Bigr)^{d/2}\cdot\Theta(\sqrt{d})\cdot\bigl(1 + O(1/d)\bigr), \]
+      <p>the shape of the bound quoted in Lemma 3. Only the exponential part \((2\pi e/d)^{d/2}\) matters: raised to the power \(2/d\) in the SLB, the polynomial prefactor contributes \(\Theta(\sqrt{d})^{2/d} \to 1\). That is the entire cancellation — the sphere's surface area grows like \((2\pi e/d)^{d/2}\), which is precisely what neutralizes the \(d/(2\pi e)\) from Lemma 2. The same \((1 - O(1/d))\) bookkeeping absorbs whichever constant convention the entropy carries.</p>
+    </div></details>
+
+    <h3>Plugging in the budget: \(B = b\cdot d\)</h3>
+    <div class="mathblock">
+      <div class="mtitle">The floor, in bit-width form</div>
+      \[ B = b\,d \quad\Longrightarrow\quad D \;\ge\; 2^{-2B/d} \;=\; 2^{-2bd/d} \;=\; 2^{-2b} \;=\; 4^{-b} \]
+      <p class="eq-note">Exactly the exponent of TurboQuant's Theorem 1 guarantee \(\frac{\sqrt{3}\,\pi}{2}\cdot 4^{-b}\) and of the Panter–Dite formula from Ch. 05. The \(4^{-b}\) decay is a law of nature; implementations negotiate only the multiplicative constant in front.</p>
+    </div>
+
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer · the same floor by counting cells</span>
+      <p>No information theory needed to see <em>why</em> the exponent is \(4^{-b}\). A \(B\)-bit description has \(2^{B}\) possible outputs, so the sphere must be covered by \(2^{B}\) reconstruction cells. Covering a \(d\)-sphere with \(N\) cells forces typical cell radius \(\approx N^{-1/d}\), so typical squared error \(\approx N^{-2/d} = 2^{-2B/d} = 4^{-b}\). Each extra bit per coordinate shrinks cell radius by \(1/2\) and squared error by \(1/4\) — the same factor-of-4-per-bit you saw empirically in every experiment chapter. The Shannon lower bound makes this counting argument rigorous and distribution-aware.</p>
+    </div>
+
+    <h3>The inner-product floor, by pigeonhole</h3>
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>If \(d\) boxes collectively hold at least \(N\) balls, some box holds at least \(N/d\). The MSE floor is a statement about \(d\) coordinate errors added together — so at least one coordinate direction inherits a \(1/d\) share of it.</p>
+    </div>
+    <details class="derive lvl lvl-phd"><summary>Researcher mode · from MSE to inner products</summary><div class="body">
+      <p>Expand the MSE floor coordinate-wise, writing \(\tilde{x} = Q^{-1}(Q(x))\) and \(e_j\) for the \(j\)-th standard basis vector:</p>
+      \[ D_{\mathrm{mse}} \;=\; \sum_{j=1}^{d} \mathbb{E}\bigl[\bigl|x_j - \tilde{x}_j\bigr|^2\bigr] \;=\; \sum_{j=1}^{d} \mathbb{E}\bigl[\bigl|\langle e_j, x\rangle - \langle e_j, \tilde{x}\rangle\bigr|^2\bigr] \;\ge\; 4^{-b}. \]
+      <p>If <em>every</em> term satisfied \(\mathbb{E}\bigl[\bigl|\langle e_j,x\rangle - \langle e_j,\tilde{x}\rangle\bigr|^2\bigr] &lt; \frac{1}{d}\,4^{-b}\), the sum would be strictly below \(4^{-b}\) — contradiction. So some coordinate \(j^{\star}\) obeys</p>
+      \[ \mathbb{E}\bigl[\bigl|\langle e_{j^{\star}}, x\rangle - \langle e_{j^{\star}}, \tilde{x}\rangle\bigr|^2\bigr] \;\ge\; \frac{1}{d}\cdot 4^{-b}, \]
+      <p>and taking the query \(y = e_{j^{\star}} \in \mathbb{S}^{d-1}\) makes this exactly the claimed inner-product distortion. Two remarks. The witness direction \(j^{\star}\) depends on the quantizer — the theorem is existential, and a different \(Q\) has a different weak spot, which is precisely what makes the bound robust. And the \(\frac{1}{d}\) is not an artifact: it says per-<em>direction</em> resolution is \(d\) times coarser than per-<em>vector</em> resolution, the same \(1/d\) that appears in the Theorem 2 upper bound.</p>
+    </div></details>
+
+    <h3>Scoreboard</h3>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Quantity</th><th>Any quantizer (floor)</th><th>TurboQuant (ceiling)</th><th>Gap</th></tr></thead>
+      <tbody>
+        <tr><td>MSE, \(\|x\| = 1\), general \(b\)</td><td class="num">\(4^{-b}\)</td><td class="num">\(\frac{\sqrt{3}\,\pi}{2}\cdot 4^{-b} \approx 2.72 \cdot 4^{-b}\)</td><td class="num bad">2.72× at every \(b\)</td></tr>
+        <tr><td>MSE at \(b = 1\) (exact Lloyd–Max)</td><td class="num">0.25</td><td class="num">0.36</td><td class="num good">≈ 1.45×</td></tr>
+        <tr><td>MSE at \(b = 2\) (exact)</td><td class="num">0.0625</td><td class="num">0.117</td><td class="num good">≈ 1.87×</td></tr>
+        <tr><td>Inner product, \(y \in \mathbb{S}^{d-1}\)</td><td class="num">\(\frac{1}{d}\cdot 4^{-b}\)</td><td class="num">\(\sqrt{3}\,\pi^{2}\cdot\frac{\|y\|^2}{d}\cdot 4^{-b}\)</td><td class="num bad">≈6.3× at b=1; √3π² ≈ 17× asymptotically</td></tr>
+      </tbody>
+    </table></div>
+    <p>The general-\(b\) gap is exactly the scalar-quantizer constant \(\frac{\sqrt{3}\,\pi}{2} \approx 2.72\) (the paper rounds to \(\approx 2.7\)), inherited from Panter–Dite in Ch. 05 — it never grows with \(b\). At small bit-widths the coarse Panter–Dite estimate can be replaced by the exact Lloyd–Max costs from Ch. 04, and the gap tightens: at \(b = 1\) TurboQuant's \(0.36\) sits only \(1.45\times\) above the floor \(0.25\). On the inner-product side the floor is \(rac{1}{d}4^{-b}\); the two-stage refined values sit \(2\pi	imes\) above it at \(b=1\) (\(1.57/d\)), with the general-\(b\) constant \(\sqrt{3}\pi^{2}\) capping the asymptotic gap. The frontier, plotted on the only scale (logarithmic) where a multiplicative gap is a constant vertical distance:</p>
+
+    <div class="demo" id="demo-frontier">
+      <div class="demo-head"><span class="dot"></span><span class="t">The distortion frontier — floor vs guarantee</span><span class="hint">hover points &amp; lines</span></div>
+      <div class="demo-body">
+        <div class="stage"></div>
+      </div>
+    </div>
+
+    <h3>How close is close? Reading the frontier</h3>
+    <ul>
+      <li><strong>The exponent is closed forever.</strong> Both curves fall as \(4^{-b}\); no quantizer with bit-width \(b\) can decay faster. Every future improvement is a vertical shift downward by a constant — visible on this chart, invisible in the exponent.</li>
+      <li><strong>Alternative route: sphere packing.</strong> Comparable worst-case lower bounds follow from sphere-packing arguments [26] — with larger constants, because that regime is harder: it controls the worst-case error of every input rather than the expectation over the quantizer's randomness.</li>
+      <li><strong>Why the SLB route is the right one here.</strong> The Shannon lower bound bounds <em>expected</em> distortion — exactly the quantity in Theorems 1 and 2 — so the comparison is apples-to-apples and the constants line up instead of drifting apart across regimes.</li>
+      <li><strong>What beating 2.72× would take.</strong> The residual constant is the scalar-quantizer shape factor from Panter–Dite. Truly vectorial codebooks — lattice quantizers chasing Zador's asymptotically optimal constants — can shrink it, at the price of offline structure, codebook storage, and encodings that resist vectorization. That trade, and whether it can be made online, is where Ch. 13 picks up.</li>
+    </ul>
+
+    <div class="note"><span class="tag">Where this leaves the paper</span>
+      "Near-optimal" is now a theorem, not a vibe: within \(\frac{\sqrt{3}\,\pi}{2} \approx 2.72\) of the information-theoretic floor at every bit-width, within \(\approx 1.45\times\) at \(b = 1\), with experiments (Fig. 3 of the paper) hugging both bounds. The proof chain — Yao's swap, the sphere distribution, the Shannon lower bound, the pigeonhole step — is four moves, each independently reusable.
+    </div>
+    <p>The empirical half of the claim closes the loop: on 1536-dimensional OpenAI3 embeddings (Fig. 3 of the paper), measured MSE and inner-product distortion track the two theoretical curves across \(b = 1\) to \(5\), with the observed points sitting between the dashed floor and the solid guarantee — exactly where a near-optimal scheme must live. Theory predicted the slope, the constant, and even the small-\(b\) refinement before the experiments ran; the experiments were a confirmation, not a discovery.</p>
+  </div>
+</section>
+
+<!-- ================= CH 14 REFERENCE CARD ================= -->
+<section class="chapter" id="ch-reference" data-title="Reference card &amp; glossary">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 14</span><span>Appendix · keep this open</span></div>
+    <h2 class="chap-title">Reference card &amp; glossary</h2>
+    <p class="lede">The whole site compressed to two tables: sixteen load-bearing facts with their chapter of origin, and every term the paper assumes you know. Bookmark this; nothing here is new.</p>
+  </div>
+
+  <div class="prose">
+    <h3>The cheat sheet</h3>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Concept</th><th>In one line</th><th>Where</th></tr></thead>
+      <tbody>
+        <tr><td>Random rotation</td><td>QR of a Gaussian matrix; preserves geometry exactly, randomizes direction so worst cases become average</td><td class="num"><a href="#ch-rotation">CH 03</a></td></tr>
+        <tr><td>Beta law</td><td>\(f_X(x) = \frac{\Gamma(d/2)}{\sqrt{\pi}\,\Gamma((d-1)/2)}(1-x^2)^{(d-3)/2}\), coordinates of a sphere point; \(\to \mathcal{N}(0, 1/d)\)</td><td class="num"><a href="#ch-rotation">CH 03</a></td></tr>
+        <tr><td>Near-independence</td><td>Rotated coordinates become nearly independent in high \(d\) — this licenses scalar quantization per coordinate</td><td class="num"><a href="#ch-rotation">CH 03</a></td></tr>
+        <tr><td>Lloyd–Max</td><td>Optimal scalar quantizer = 1-D \(k\)-means; boundaries at Voronoi midpoints, centroids at cell means</td><td class="num"><a href="#ch-codebook">CH 04</a></td></tr>
+        <tr><td>Panter–Dite</td><td>\(C \le \frac{1}{12}\bigl(\int f^{1/3}\bigr)^{3} 4^{-b}\), which for the Gaussian limit equals \(\frac{\sqrt{3}\,\pi}{2}\cdot 4^{-b}\)</td><td class="num"><a href="#ch-algo1">CH 05</a></td></tr>
+        <tr><td>TurboQuant-MSE</td><td>Rotate \(\to\) per-coordinate lookup \(\to\) rotate back; \(D_{\mathrm{mse}} \le 2.72 \cdot 4^{-b}\), online and data-oblivious</td><td class="num"><a href="#ch-algo1">CH 05</a></td></tr>
+        <tr><td>Entropy coding of pointers</td><td>Index entropy \(\approx 3.8\) bits at \(b = 4\) (a free 5%); deliberately skipped to keep encoding fixed-length and fast</td><td class="num"><a href="#ch-codebook">CH 04</a></td></tr>
+        <tr><td>Bias \(2/\pi\)</td><td>1-bit MSE quantization scales inner products by \(2/\pi \approx 0.637\) — a systematic shrink, not noise</td><td class="num"><a href="#ch-bias">CH 06</a></td></tr>
+        <tr><td>QJL</td><td>\(\mathrm{sign}(Sx)\), dequantized as \(\frac{\sqrt{\pi/2}}{d} S^{\top} z\); unbiased with \(\mathrm{Var} \le \frac{\pi}{2d}\|y\|^2\)</td><td class="num">CH 07</td></tr>
+        <tr><td>Two-stage composition</td><td>\((b{-}1)\) MSE bits + 1 QJL bit on the residual + stored \(\gamma = \|r\|\) = the unbiased inner-product quantizer</td><td class="num">CH 08</td></tr>
+        <tr><td>Unbiasedness</td><td>\(\mathbb{E}\bigl[\langle y, \tilde{x}\rangle\bigr] = \langle y, x\rangle\) — zero-mean error washes out; bias would compound across layers</td><td class="num">CH 08</td></tr>
+        <tr><td>Shannon lower bound</td><td>\(D \ge 2^{-2B/d}\) for sphere-uniform sources; with \(B = bd\) this is the \(4^{-b}\) floor</td><td class="num"><a href="#ch-lowerbound">CH 09</a></td></tr>
+        <tr><td>Yao's minimax</td><td>Worst-case inputs + randomized algorithm ≡ randomized inputs + deterministic algorithm, for lower bounds</td><td class="num"><a href="#ch-lowerbound">CH 09</a></td></tr>
+        <tr><td>Pigeonhole step</td><td>\(d\) coordinate errors summing to \(\ge 4^{-b}\) force one direction with error \(\ge \frac{1}{d}4^{-b}\) — the inner-product floor</td><td class="num"><a href="#ch-lowerbound">CH 09</a></td></tr>
+        <tr><td>Outlier channel split</td><td>2.5 bits = 32 outlier channels @ 3b + 96 regular @ 2b (of 128); more budget where the mass is</td><td class="num">CH 11</td></tr>
+        <tr><td>1@k recall</td><td>How often the true top-1 result appears within the top-\(k\) returned — the search quality metric</td><td class="num">CH 12</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="note"><span class="tag">Units check · reading the numbers correctly</span>
+      \(D_{\mathrm{mse}}\) is measured on unit-norm vectors, so it is a <b>total</b> reconstruction error, not a per-coordinate one: at \(b = 4\) the floor \(4^{-4} \approx 0.0039\) means the reconstructed 1536-dimensional vector misses by \(\sqrt{0.0039} \approx 0.06\) in Euclidean distance. The inner-product bound carries \(\|y\|^2/d\): with unit \(y\) in \(d = 1536\), the per-query error floor at \(b = 4\) is \(4^{-4}/1536 \approx 2.5 \times 10^{-6}\) — attention logits are protected far more tightly than raw coordinates, which is exactly why 2.5-bit KV caches behave like full precision downstream.
+    </div>
+
+    <h3>Glossary</h3>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Term</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td>Vector quantization (VQ)</td><td>Compressing a whole \(d\)-dimensional vector to a bit string, exploiting cross-coordinate structure.</td></tr>
+        <tr><td>Scalar quantizer</td><td>A map sending each real coordinate independently to one of \(2^b\) stored values.</td></tr>
+        <tr><td>Codebook</td><td>The stored list of reconstruction values (centroids) a quantizer snaps inputs to.</td></tr>
+        <tr><td>Centroid</td><td>A reconstruction level; optimally, the mean of the density inside its Voronoi cell.</td></tr>
+        <tr><td>Bit-width \(b\)</td><td>Average bits spent per coordinate; a quantizer's total budget is \(B = b\cdot d\).</td></tr>
+        <tr><td>Distortion</td><td>Expected loss of a reconstruction; here squared reconstruction error or squared inner-product error.</td></tr>
+        <tr><td>MSE</td><td>Mean squared error \(\mathbb{E}\|x - \tilde{x}\|^2\) between original and dequantized vectors.</td></tr>
+        <tr><td>Inner-product distortion</td><td>\(\mathbb{E}|\langle y,x\rangle - \langle y,\tilde{x}\rangle|^2\) — error in the quantity attention and search actually consume.</td></tr>
+        <tr><td>Unbiased estimator</td><td>A random reconstruction whose expected estimate equals the truth: \(\mathbb{E}\langle y,\tilde{x}\rangle = \langle y,x\rangle\).</td></tr>
+        <tr><td>Data-oblivious / online</td><td>Requires no calibration data or preprocessing; applies identically to the first vector and the billionth.</td></tr>
+        <tr><td>Offline calibration</td><td>Learning codebooks from a dataset (often with Hessian information) before any quantization happens.</td></tr>
+        <tr><td>KV cache</td><td>Stored key/value vectors for every past token at every layer; grows with context length and dominates long-context memory.</td></tr>
+        <tr><td>Attention logits</td><td>The \(QK^{\top}\) inner products that softmax turns into weights — the geometry a quantizer must preserve.</td></tr>
+        <tr><td>Product quantization (PQ)</td><td>Splitting vectors into sub-vectors, each quantized by its own learned \(k\)-means codebook (Jégou et al.).</td></tr>
+        <tr><td>RabitQ</td><td>Grid/sphere-projection PQ variant: preprocessing-free but not vectorizable, with suboptimal stated bounds.</td></tr>
+        <tr><td>KIVI</td><td>Tuning-free 2-bit KV-cache scalar quantizer; strong in practice, no formal distortion guarantees.</td></tr>
+        <tr><td>PolarQuant</td><td>KV-cache quantizer using polar-coordinate transformations; a theory-carrying baseline in the experiments.</td></tr>
+        <tr><td>QJL</td><td>Quantized Johnson–Lindenstrauss: 1-bit \(\mathrm{sign}(Sx)\) sketch giving unbiased inner products with \(\frac{\pi}{2d}\|y\|^2\) variance.</td></tr>
+        <tr><td>JL transform</td><td>Random projection preserving all pairwise geometry up to \((1\pm\varepsilon)\); QJL is its 1-bit quantized descendant.</td></tr>
+        <tr><td>Random rotation \(\Pi\)</td><td>Orthogonal matrix from QR of iid Gaussians; \(\Pi x\) is uniform on the sphere for any unit \(x\).</td></tr>
+        <tr><td>Unit sphere \(\mathbb{S}^{d-1}\)</td><td>The set of unit vectors in \(\mathbb{R}^d\); the standard setting after norms are stored separately.</td></tr>
+        <tr><td>Beta distribution</td><td>The law of a single coordinate of a uniform sphere point; converges to \(\mathcal{N}(0, 1/d)\).</td></tr>
+        <tr><td>Differential entropy \(h(x)\)</td><td>\(-\int p \log p\); the continuous analogue of Shannon entropy, driving the lower bound.</td></tr>
+        <tr><td>Mutual information \(I(x;y)\)</td><td>\(h(x) - h(x\mid y)\): how many bits the reconstruction reveals about the source; the lower bound's budget.</td></tr>
+        <tr><td>Voronoi cell</td><td>Region of inputs closer to one centroid than any other; nearest-neighbor assignment is optimal under squared error.</td></tr>
+        <tr><td>Residual \(r\)</td><td>What the MSE stage failed to capture: \(r = x - \tilde{x}_{\mathrm{mse}}\); the part QJL gets to encode.</td></tr>
+        <tr><td>\(\gamma\)</td><td>The stored residual norm \(\|r\|\) that rescales the QJL sketch at dequantization time.</td></tr>
+        <tr><td>Yao's minimax principle</td><td>A lower bound for randomized algorithms on worst-case inputs follows from one hard distribution against deterministic algorithms.</td></tr>
+        <tr><td>Sphere packing</td><td>Counting how many well-separated directions fit on \(\mathbb{S}^{d-1}\); an alternative, looser route to the same floor.</td></tr>
+        <tr><td>Needle-in-a-haystack</td><td>Benchmark hiding a sentence in a long document and testing whether the model retrieves it; TurboQuant matches full precision at 4× compression.</td></tr>
+        <tr><td>LongBench-E</td><td>Length-balanced subset of LongBench for fair end-to-end comparison across context sizes.</td></tr>
+        <tr><td>Outlier channels</td><td>The few coordinates with anomalously large magnitudes; given extra bits via the channel split.</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="note"><span class="tag">Where to go next</span>
+      For the full proof chain in the author's own order, read the three <em>Researcher mode</em> derivations in <a href="#ch-lowerbound">CH 09</a> back to back — Yao, then the backward Gaussian test channel, then pigeonhole. For the algorithms themselves, <a href="#ch-algo1">CH 05</a> (MSE stage) and <a href="#ch-bias">CH 06</a> into CH 08 (bias and the QJL repair) contain the pseudocode-level detail. For what remains unsolved — closing the \(2.72\times\) constant with online-friendly lattice codebooks, small-\(d\) correlation effects, learned-but-streaming hybrids — continue to CH 13.
+    </div>
+  </div>
+</section>

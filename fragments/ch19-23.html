@@ -1,0 +1,454 @@
+<!-- ================= CH 19 HOW IT STACKS ================= -->
+<section class="chapter" id="ch-stack" data-title="How it stacks — the compression flywheel">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 19</span><span>Synthesis · why the performance happens</span></div>
+    <h2 class="chap-title">How it stacks: the compression flywheel</h2>
+    <p class="lede">No single trick makes Kimi K3 fast. It is a flywheel: each innovation removes exactly the obstacle that the previous one creates, and the systems layer removes the obstacles the architecture creates. Read the six causal threads below, then hover the dependency graph.</p>
+  </div>
+
+  <div class="prose">
+    <div class="analogy">
+      <span class="tag">Analogy · the row of dominoes</span>
+      <p>Bounding a decay constant (a one-line numerical fix) is the first domino. It tips into cheap matrix-multiply kernels, which tip into an affordable hybrid attention mix, which tips into million-token contexts — which tip into affordable agentic RL at that scale, which produces the long-horizon agent behavior that wins the benchmarks. Pull one domino out and the chain stalls.</p>
+    </div>
+
+    <h3>Thread 1 — a bounded constant buys a million tokens</h3>
+    <p>Fixing \(g_{\min} = -5\) in KDA's decay mapping (<span class="lvl-tag" style="color:var(--blue-deep)">Ch 03</span>) looks like numerology. Its consequence is structural: every chunk tile becomes a dense tensor-core matmul instead of a slow position-pair diagonal fallback. Cheap KDA tiles make the <strong>3:1 hybrid rhythm viable</strong> — three summarizer layers for one exact layer. Because KDA's gated recurrence carries positional information implicitly, the exact layers need no RoPE at all (<span style="color:var(--blue-deep)">Ch 04</span>), so extending context to 1M requires <em>zero rescaling</em>. One constant → the entire long-context story.</p>
+
+    <h3>Thread 2 — width separation buys 896 specialists</h3>
+    <p>LatentMoE runs routed experts at half width (\(3584\), not \(7168\); <span style="color:var(--blue-deep)">Ch 07</span>). That single projection decision shrinks per-expert cost ~4.7×, which is what makes <strong>896 experts × top-16 routing</strong> economically sane. Knowledge capacity scales to 2.78T parameters while per-token compute stays at 104B — the definition of sparse scaling.</p>
+
+    <h3>Thread 3 — stability buys quantization buys size</h3>
+    <p>Three stabilizers — SiTU-GLU's hard ±100 activation cap, RMSNorm before expert up-projection, and Quantile Balancing's exact target loads — keep training stable at 56:1 sparsity (<span style="color:var(--blue-deep)">Ch 07–09</span>). Stability is precisely what allows quantization-aware training from SFT onward: MXFP4 expert weights cut memory 5.6 TB → 1.4 TB (<span style="color:var(--blue-deep)">Ch 15</span>), which is what makes a 2.8T-parameter model trainable and servable at all. <em>The boring-sounding fixes are load-bearing walls.</em></p>
+
+    <h3>Thread 4 — depth needs a highway</h3>
+    <p>Attention Residuals give all 93 layers access to all previous block summaries (<span style="color:var(--blue-deep)">Ch 06</span>), so +52% depth over K2 actually pays. Bonus compounding: those same block representations become the multi-level features feeding the EAGLE-3 draft model at inference (<span style="color:var(--blue-deep)">Ch 16</span>) — architecture reused as inference acceleration.</p>
+
+    <h3>Thread 5 — optimization quality becomes scaling efficiency</h3>
+    <p>Per-Head Muon keeps 96 attention heads learning at independent, well-conditioned rates (<span style="color:var(--blue-deep)">Ch 10</span>). Combined with retuned batch/LR/tokens-per-param, this is part of the measured <strong>~2.5× scaling-efficiency gain</strong> over K2 (<span style="color:var(--blue-deep)">Ch 12</span>): same FLOPs budget, meaningfully lower loss.</p>
+
+    <h3>Thread 6 — systems co-design closes the loop</h3>
+    <p>FlashKDA overlaps intra-chunk compute with state propagation; KCP compresses context parallelism to fixed-size messages; MoonEP guarantees perfectly balanced expert ranks; AgentENV forks microVM sandboxes for side-effect-free reward judging (<span style="color:var(--blue-deep)">Ch 17–18</span>). Throughput is what turns "1M-token agentic RL" from a thought experiment into something a few hundred GPUs can run — and agentic RL is what wins the benchmark classes in <span style="color:var(--blue-deep)">Ch 22</span>.</p>
+
+    <div class="demo" id="demo-stack">
+      <div class="demo-head"><span class="dot"></span><span class="t">The flywheel, as a graph</span><span class="hint">hover nodes · edges light up</span></div>
+      <div class="demo-body"><div class="stage"></div></div>
+    </div>
+
+    <div class="note"><span class="tag">How to read it</span>
+      Left column = design decisions; middle columns = immediate consequences; right = outcomes. Color encodes subsystem, not importance. Every edge is a claim of the form "this removed that obstacle" — hover any node to see both halves.
+    </div>
+  </div>
+</section>
+
+<!-- ================= CH 20 BOTTLENECKS ================= -->
+<section class="chapter" id="ch-bottlenecks" data-title="Bottlenecks — where it still hurts">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 20</span><span>Synthesis · honest analysis</span></div>
+    <h2 class="chap-title">Bottlenecks: where it still hurts</h2>
+    <p class="lede">A paper describes its strengths; an engineer maps its remaining limits. These are the nine places Kimi K3's architecture still pays rent — with the math of why, and what the design already does about each. This map is also the menu for Chapter 21.</p>
+  </div>
+
+  <div class="prose">
+    <div class="analogy">
+      <span class="tag">Analogy · the medical checkup</span>
+      <p>Think of this chapter as the model's stress test report: resting heart rate is fine (benchmarks look great) — here are the nine joints that will ache first when you ask for more. Severity chips say how loud the ache gets at 1M-token scale.</p>
+    </div>
+
+    <div class="grid2">
+      <div class="card"><h4 style="margin-top:0">1 · Fixed-state capacity <span class="chip high">high</span></h4>
+        <p>KDA's memory is one matrix \(S \in \mathbb{R}^{d_k \times d_v}\) — a constant-size summary of unlimited history. Writes interfere: two similar keys contend for the same outer-product direction, and the delta rule's erasure step \(I - \alpha_t k_t k_t^{\top}\) removes along only ONE direction per token. Exact retrieval of scattered facts therefore leans on the 25% exact layers.</p>
+        <p><b>K3's answer:</b> hybrid rhythm + AttnRes gives exact passes room to compensate. <b>Residual risk:</b> capacity is still O(1) in sequence length.</p>
+      </div>
+      <div class="card"><h4 style="margin-top:0">2 · The residual quadratic tail <span class="chip high">high</span></h4>
+        <p>The hybrid trades memory, not asymptotics: 25% of layers remain \(O(n^2)\). At \(n = 10^6\), those Gated MLA layers dominate prefill FLOPs and all KV traffic; the other 75% barely register on the bill.</p>
+        <p><b>K3's answer:</b> MLA latent compression (~48KB → ~3KB per token per layer, illustrative dims) and FP32-accumulation kernels keep the tail as thin as possible. <b>Residual risk:</b> still quadratic.</p>
+      </div>
+      <div class="card"><h4 style="margin-top:0">3 · Decode bandwidth roofline <span class="chip med">medium</span></h4>
+        <p>Autoregressive decoding reads essentially every active parameter once per token: at batch 1 the GPU is memory-bandwidth-bound, not FLOP-bound. Per-token bytes ≈ active weights (MXFP4) + recurrent states + KV pages.</p>
+        <p><b>K3's answer:</b> 4-bit weights halve the reads; WarpDecode streams weights token-centrically; EAGLE-3 amortizes them across ~2-4 accepted tokens per pass.</p>
+      </div>
+      <div class="card"><h4 style="margin-top:0">4 · Router myopia <span class="chip med">medium</span></h4>
+        <p>Top-16 routing is greedy per token: it cannot see global load, EP topology, or that expert 217 is three network hops away. Quantile Balancing equalizes statistics, not semantic conflicts (two "law" experts both overloaded while a "botany" expert idles).</p>
+        <p><b>K3's answer:</b> QB for balance + MoonEP redundant experts for topology. <b>Residual risk:</b> specialization-vs-balance tension remains.</p>
+      </div>
+      <div class="card"><h4 style="margin-top:0">5 · Numerics ceiling <span class="chip med">medium</span></h4>
+        <p>BF16's range limit (\(\approx 3.4 \times 10^{38}\)) forced \(g_{\min} = -5\) — a modeling constraint disguised as an engineering one: the model structurally cannot learn per-token decays below \(e^{-5}\). Meanwhile FP32 accumulation doubles the attention output-tile footprint.</p>
+        <p><b>K3's answer:</b> bounded mappings + kernel redesign (overlap output tile with KV staging). <b>Residual risk:</b> the floor is arbitrary hardware history, not optimality.</p>
+      </div>
+      <div class="card"><h4 style="margin-top:0">6 · Communication <span class="chip med">medium</span></h4>
+        <p>Scale-out is bounded by all-gathers and all-to-alls: context parallelism exchanges fragments, expert parallelism dispatches tokens, pipeline parallelism moves activations. At 1M contexts these latencies compound across 93 layers.</p>
+        <p><b>K3's answer:</b> KCP's fixed-size fragments, zero-copy MoonEP dispatch, fused GEMM epilogues, P2P Muon sharding.</p>
+      </div>
+      <div class="card"><h4 style="margin-top:0">7 · RL rollout cost <span class="chip med">medium</span></h4>
+        <p>Agentic trajectories at 1M contexts are the most expensive training data imaginable: each step re-invokes the full 104B-active model, and sandboxed environments add wall-clock latency outside the GPU.</p>
+        <p><b>K3's answer:</b> partial rollouts, co-located training, KV write-back pools, pause/fork microVMs (98% of sandbox life is spent awaiting inference).</p>
+      </div>
+      <div class="card"><h4 style="margin-top:0">8 · Quantization error floor <span class="chip low">low</span></h4>
+        <p>MXFP4's 16 levels per block introduce noise QAT can compensate but never remove; sensitive components (attention projections, router, shared experts) stay high-precision and set the real memory floor.</p>
+        <p><b>K3's answer:</b> selective precision placement — spend bits only where sensitivity analysis says they matter.</p>
+      </div>
+      <div class="card"><h4 style="margin-top:0">9 · Activation memory at depth <span class="chip med">medium</span></h4>
+        <p>93 layers × long context × micro-batch is an activation tsunami; backward passes need most of it until gradients arrive.</p>
+        <p><b>K3's answer:</b> unified activation manager (recompute / FP8 / CPU / remote-offload policies), checkpointed AttnRes blocks, Pipeline ZeRO-2 gradient sharding.</p>
+      </div>
+    </div>
+
+    <div class="note"><span class="tag">Bridge</span>
+      Each bottleneck above has a matching entry in the Optimization Lab next door. The pattern to notice: most remaining costs trace back to either (a) the fixed-size state's capacity math or (b) the stubborn quadratic quarter — both are <em>linear algebra problems wearing architecture costumes</em>.
+    </div>
+  </div>
+</section>
+
+<!-- ================= CH 21 OPTIMIZATION LAB ================= -->
+<section class="chapter" id="ch-optlab" data-title="Optimization lab — the linear algebra ahead">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 21</span><span>Research · proposed extensions</span></div>
+    <h2 class="chap-title">Optimization lab: where the linear algebra goes next</h2>
+    <p class="lede">Eighteen concrete, logically-motivated upgrades — each attacking one bottleneck from Chapter 20 by changing the underlying linear algebra rather than throwing hardware at it. Organized as five tracks, from memory mathematics to systems topology.</p>
+  </div>
+
+  <div class="prose">
+    <div class="warn"><span class="tag">Read this first · these are proposals, not paper claims</span>
+      Everything in this chapter is reasoned speculation: standard published linear-algebra and systems techniques applied to K3's bottlenecks. None of it is claimed to be in the Kimi K3 report. Expected gains are qualitative; every card lists its main risk.
+    </div>
+
+    <h3>Track A — State capacity (the fixed-size notebook problem)</h3>
+    <div class="grid2">
+      <div class="opt-card"><header><span class="cat">A1 · Rank-r Householder writes</span><h4>Generalize the erasure operator</h4></header>
+        <div class="ob">
+          <p>KDA erases along one rank-1 direction per token: \(I - \alpha_t k_t k_t^{\top}\). Use a product of \(r\) such terms (or a block Householder reflector) so each write carves an \(r\)-dimensional erasure subspace:</p>
+          \[ S_t = \Big(\textstyle\prod_{i=1}^{r} (I - \alpha_{t,i}\, k_{t,i} k_{t,i}^{\top})\Big)\, \mathrm{diag}(\beta_t)\, S_{t-1} \;+\; \sum_{i=1}^{r} \alpha_{t,i}\, k_{t,i} v_{t,i}^{\top} \]
+          <p>Still a product of cheap factors; still chunkwise-parallel with the same UT-transform machinery.</p>
+          <dl><dt>Expected gain</dt><dd>Less interference on long-range retrieval; state stays informative at 1M tokens.</dd>
+          <dt>Risk</dt><dd>\(r\times\) more per-token parameters and kernel complexity; diminishing returns if keys are already near-orthogonal.</dd>
+          <dt>Evidence</dt><dd>Block Householder QR is standard numerics; multi-slot delta rules appear in fast-weight literature (Schmidhuber 1992; Schlag et al. 2021).</dd></dl>
+        </div>
+      </div>
+      <div class="opt-card"><header><span class="cat">A2 · Chunked-QR orthogonal writes</span><h4>Write only into fresh directions</h4></header>
+        <div class="ob">
+          <p>Before writing, orthonormalize the chunk's keys against what the state already occupies (modified Gram–Schmidt per chunk): \(k' = k - Q_Q Q_Q^{\top} k\) where \(Q_Q\) spans occupied read directions. New patterns then land in fresh coordinates instead of overwriting similar ones.</p>
+          <dl><dt>Expected gain</dt><dd>Slower state saturation; better-conditioned reads over very long documents.</dd>
+          <dt>Risk</dt><dd>An extra QR pass per chunk on the critical path; needs fusing into FlashKDA to stay bandwidth-neutral.</dd>
+          <dt>Evidence</dt><dd>Householder/MGS orthogonalization is the backbone of stable least-squares solvers; online PCA uses exactly this trick.</dd></dl>
+        </div>
+      </div>
+      <div class="opt-card"><header><span class="cat">A3 · Spectral-constrained decay</span><h4>A learnable floor instead of g_min = −5</h4></header>
+        <div class="ob">
+          <p>The BF16-imposed \(g_{\min} = -5\) is arbitrary. Parameterize the transition's spectrum directly via a Cayley transform of a learned skew-symmetric matrix \(\Omega\), scaled inside the unit disk:</p>
+          \[ T_t = \rho_t \,(I + \Omega_t)(I - \Omega_t)^{-1}, \qquad \Omega_t^{\top} = -\Omega_t \;\Rightarrow\; \lambda(T_t) = \rho_t e^{i\theta},\; \rho_t \in (0,1) \]
+          <p>Every eigenvalue is provably contractive by construction — no sigmoid bound, no overflow cliff, and the decay rate becomes a learned function of input.</p>
+          <dl><dt>Expected gain</dt><dd>Removes the hardware-history constraint; finer control of retention per channel pair.</dd>
+          <dt>Risk</dt><dd>Dense \(d_k \times d_k\) transitions break the low-rank kernel story unless diagonal+low-rank approximations are used (S4D/Mamba-style).</dd>
+          <dt>Evidence</dt><dd>Cayley parameterization of skew-symmetric matrices is standard in Riemannian optimization; S4/S5/Mamba constrain spectra similarly.</dd></dl>
+        </div>
+      </div>
+      <div class="opt-card"><header><span class="cat">A4 · Sketched keys</span><h4>JL-compress d_k before it costs you</h4></header>
+        <div class="ob">
+          <p>State size scales as \(d_k \times d_v\). Project keys through a Johnson–Lindenstrauss sketch \(R \in \mathbb{R}^{d' \times d_k}\), \(d' \ll d_k\): inner products distort by at most \(1 \pm \varepsilon\) while the state shrinks quadratically in \(d'\).</p>
+          <dl><dt>Expected gain</dt><dd>4× smaller states at comparable fidelity → bigger states per byte of HBM.</dd>
+          <dt>Risk</dt><dd>Sketch collisions blur nearby keys — precisely the interference we fight; needs structured sketches (CountSketch) to control.</dd>
+          <dt>Evidence</dt><dd>JL lemma guarantees; CountSketch inner products used at scale in streaming algorithms.</dd></dl>
+        </div>
+      </div>
+    </div>
+
+    <h3>Track B — Structured projections (cheaper dense matrices)</h3>
+    <div class="grid2">
+      <div class="opt-card"><header><span class="cat">B1 · Monarch / butterfly projections</span><h4>O(d√d) instead of O(d²)</h4></header>
+        <div class="ob">
+          <p>Replace selected dense projections (\(W_q, W_o\), latent up/down) with products of two block-diagonal matrices and fixed permutations:</p>
+          \[ W = P_1\, B_1\, B_2\, P_2, \qquad \text{params } O(d\sqrt{d}) \text{ vs } O(d^2) \]
+          <p>Hardware-friendly: block-diagonals map cleanly onto tensor-core tiles.</p>
+          <dl><dt>Expected gain</dt><dd>Meaningful cuts to projection FLOPs/params at \(d = 7168\); faster prefill.</dd>
+          <dt>Risk</dt><dd>Per-layer expressivity drop; needs careful placement (output gates first, query paths later).</dd>
+          <dt>Evidence</dt><dd>Monarch matrices (Dao et al., 2022); butterfly factorizations have FFT-like structure proofs.</dd></dl>
+        </div>
+      </div>
+      <div class="opt-card"><header><span class="cat">B2 · Kronecker-factored experts</span><h4>More experts from the same silicon</h4></header>
+        <div class="ob">
+          <p>Factor each expert FFN weight \(W \in \mathbb{R}^{3584 \times 3072}\) as \(W_1 \otimes W_2\) with small factors (\(64{\times}48\), \(56{\times}64\)): ~6,656 params instead of ~11M per matrix.</p>
+          <dl><dt>Expected gain</dt><dd>Expert count could grow several-fold at fixed memory — knowledge capacity for free-ish.</dd>
+          <dt>Risk</dt><dd>Known quality degradation; Kronecker structure limits expert specialization — the exact thing MoE buys.</dd>
+          <dt>Evidence</dt><dd>Kronecker-factored layers across DL (Ioannou et al. 2015; Kronliner et al. 2019).</dd></dl>
+        </div>
+      </div>
+      <div class="opt-card"><header><span class="cat">B3 · Tensor-train embeddings</span><h4>Shrink the 160K × 7168 lookup table</h4></header>
+        <div class="ob">
+          <p>The vocabulary embedding holds \(160{,}000 \times 7168 \approx 1.15\)B parameters. A tensor-train factorization over reshaped indices stores TT-cores whose total size is tens of millions at modest ranks — ~100× compression of the table.</p>
+          <dl><dt>Expected gain</dt><dd>Frees HBM/CPU offload budget for experts or longer contexts.</dd>
+          <dt>Risk</dt><dd>Lookup cost rises (sequential core evaluation); quality risk on rare tokens.</dd>
+          <dt>Evidence</dt><dd>TT-embeddings (Fischer et al., 2019) match full tables on language tasks at large compression.</dd></dl>
+        </div>
+      </div>
+      <div class="opt-card"><header><span class="cat">B4 · Low-rank + diagonal latents</span><h4>Compress the compressor</h4></header>
+        <div class="ob">
+          \[ W_{\text{down}} = U V + \mathrm{diag}(d), \qquad U \in \mathbb{R}^{7168 \times r},\; V \in \mathbb{R}^{r \times 3584} \]
+          <p>MLA already proved latent compression works for KV; apply the same discipline inside the MoE latent path: a rank-\(r\) bridge plus a free diagonal keeps per-channel scaling expressive at tiny cost.</p>
+          <dl><dt>Expected gain</dt><dd>Smaller router/expert I/O at unchanged model width; pairs well with B1.</dd>
+          <dt>Risk</dt><dd>Rank choice becomes a sensitive hyperparameter; gradient path through bottleneck narrows.</dd>
+          <dt>Evidence</dt><dd>Low-rank+diagonal is the standard structured-sparse compromise (e.g., ReLoBra, LoRA-family results).</dd></dl>
+        </div>
+      </div>
+    </div>
+
+    <h3>Track C — Attention budgeting (thinning the quadratic quarter)</h3>
+    <div class="grid2">
+      <div class="opt-card"><header><span class="cat">C1 · Nyström landmark MLA</span><h4>Approximate the exact layers</h4></header>
+        <div class="ob">
+          <p>The 25% Gated MLA layers are the asymptotic wall. Nyström approximation builds the softmax from \(m \ll n\) landmark columns:</p>
+          \[ A_{n \times n} \approx \tilde{A} = C\, (C^{\dagger}_{m})^{+}\, C^{\top} \;\Rightarrow\; O(nm) \text{ attention} \]
+          <p>Keep true exact passes only at block boundaries where global coherence matters most.</p>
+          <dl><dt>Expected gain</dt><dd>Prefill quadratic term drops from \(n^2\) to \(nm\) (100× fewer column touches at m=10⁴).</dd>
+          <dt>Risk</dt><dd>Long-range needle retrieval can degrade — the very benchmark class K3 targets; needs hybrid exact/fallback routing.</dd>
+          <dt>Evidence</dt><dd>Nyströmformer (Xiong et al., 2021); landmark softmax variants in linear-attention hybrids.</dd></dl>
+        </div>
+      </div>
+      <div class="opt-card"><header><span class="cat">C2 · Sliding window + global sentinels</span><h4>Push the rhythm from 3:1 toward 7:1</h4></header>
+        <div class="ob">
+          <p>If rare MLA layers attend to a window plus a few learned sentinel tokens that summarize off-window content, their KV pages stop growing at 1M contexts — and the KDA share of the mix can rise without quality loss.</p>
+          <dl><dt>Expected gain</dt><dd>KV traffic at 1M contexts cut dramatically; cheaper decode batches.</dd>
+          <dt>Risk</dt><dd>Sentinel design is delicate — they become information bottlenecks under adversarial retrieval.</dd>
+          <dt>Evidence</dt><dd>Attention sinks / streaming LLM sentinels; Longformer-style global tokens.</dd></dl>
+        </div>
+      </div>
+      <div class="opt-card"><header><span class="cat">C3 · Multi-rate latents</span><h4>Hierarchical cache compression</h4></header>
+        <div class="ob">
+          <p>Cache old tokens in a coarse latent (smaller \(c_t\)), recent tokens in a fine one — a temporal hierarchy inside the KV pool itself, mirroring how K3 already decouples physical blocks from hash blocks.</p>
+          <dl><dt>Expected gain</dt><dd>Sub-linear cache growth in practice; prefix-cache hits get cheaper too.</dd>
+          <dt>Risk</dt><dd>Two-tier eviction logic; consistency with speculative-decoding state rebuilds.</dd>
+          <dt>Evidence</dt><dd>Hierarchical/multi-resolution caching in streaming systems; token-merging results (ToMe).</dd></dl>
+        </div>
+      </div>
+    </div>
+
+    <h3>Track D — Numerics (spend bits where they matter)</h3>
+    <div class="grid2">
+      <div class="opt-card"><header><span class="cat">D1 · MXFP8 recurrent-state caching</span><h4>Quantize the state like the weights</h4></header>
+        <div class="ob">
+          <p>KDA states are already rebuilt from projected inputs during verification (Ch 18). The natural next step: store states at rest as microscaled FP8 blocks — half the bytes of BF16, with block exponents absorbing the dynamic range that once forced FP32 caution.</p>
+          <dl><dt>Expected gain</dt><dd>KV-pool and RL write-back bandwidth halved for the KDA share.</dd>
+          <dt>Risk</dt><dd>Accumulated quantization noise across 70 layers × long sequences; needs error-feedback.</dd>
+          <dt>Evidence</dt><dd>MX formats proven on weights/activations (Ch 15); state quantization is the unexplored third leg.</dd></dl>
+        </div>
+      </div>
+      <div class="opt-card"><header><span class="cat">D2 · Compensated accumulation</span><h4>Kahan sums inside tensor cores</h4></header>
+        \[ s \leftarrow s + (y - c), \qquad c \leftarrow (s - y) - c \quad \text{(error carried forward)} \]
+        <p>Carrying the rounding residual recovers much of FP32 accumulation accuracy in narrower datatypes — potentially relaxing the doubled output-tile footprint that forced K3's kernel redesign.</p>
+        <dl><dt>Expected gain</dt><dd>Smaller attention tiles, higher occupancy; possibly BF16-safe decay bounds relax too.</dd>
+        <dt>Risk</dt><dd>Extra registers/instructions per MMA epilogue — must beat the cost of just using FP32 tiles.</dd>
+        <dt>Evidence</dt><dd>Kahan (1965); compensated dot-products standard in numerical libraries.</dd></dl>
+      </div>
+      <div class="opt-card"><header><span class="cat">D3 · Stochastic rounding for state updates</span><h4>Unbiased decay statistics</h4></header>
+        <div class="ob">
+          <p>Rounding each state update stochastically keeps \(\mathbb{E}[\hat{S}_t] = S_t\) — decay never systematically biases toward zero the way round-to-nearest does across millions of multiply-round cycles.</p>
+          <dl><dt>Expected gain</dt><dd>Makes aggressive low-precision states statistically safe; complements D1.</dd>
+          <dt>Risk</dt><dd>Variance injection into the recurrence; hardware RNG cost per element.</dd>
+          <dt>Evidence</dt><dd>Stochastic rounding is the reason bfloat16-era training survived 8-bit momentum in TPU-era systems.</dd></dl>
+        </div>
+      </div>
+    </div>
+
+    <h3>Track E — Systems &amp; routing (topology-aware everything)</h3>
+    <div class="grid2">
+      <div class="opt-card"><header><span class="cat">E1 · Ring prefix-scan KCP</span><h4>Hide reconstruction latency entirely</h4></header>
+        <div class="ob">
+          <p>KCP currently all-gathers fragments then reconstructs sequentially. A pipelined ring scan overlaps fragment transfer with composition: rank \(i\) forwards \((M[j], \bar{S}[j])\) downstream while applying its own — turning latency into throughput.</p>
+          <dl><dt>Expected gain</dt><dd>Context-parallel prefill latency approaches compute-bound limit at scale-out.</dd>
+          <dt>Risk</dt><dd>Ring order constrains scheduling; interaction with MoonEP dispatch ordering.</dd>
+          <dt>Evidence</dt><dd>Ring all-reduce/prefix-scan practice in NCCL-class collectives.</dd></dl>
+        </div>
+      </div>
+      <div class="opt-card"><header><span class="cat">E2 · Expert subspace merging</span><h4>Prune the parliament honestly</h4></header>
+        <div class="ob">
+          <p>Compute principal angles between stacked expert weight subspaces \(U_i^{\top} U_j\); merge experts whose angles sit below a threshold (near-duplicate specializations), reinvesting freed parameter budget in new active-expert width.</p>
+          <dl><dt>Expected gain</dt><dd>Higher effective diversity per FLOP; smaller expert memory at unchanged quality.</dd>
+          <dt>Risk</dt><dd>Merging changes router semantics mid-training; best done between phases (SFT→RL boundary).</dd>
+          <dt>Evidence</dt><dd>Spectral clustering of neural weights; model-merging results showing redundant specialists.</dd></dl>
+        </div>
+      </div>
+      <div class="opt-card"><header><span class="cat">E3 · Cascade routing</span><h4>Cheap gate before expensive router</h4></header>
+        <div class="ob">
+          <p>Let the always-on shared experts produce a confidence score; when max-probability exceeds a threshold \(\tau\), skip the top-16 router entirely and take the shared path. Hard tokens pay for full routing; easy ones don't.</p>
+          <dl><dt>Expected gain</dt><dd>Router GEMM + dispatch comms skipped on the easy-token majority.</dd>
+          <dt>Risk</dt><dd>Threshold tuning; distribution shift makes "easy" drift over training.</dd>
+          <dt>Evidence</dt><dd>Cascade classifiers; mixture-depths / early-exit results in LLM inference.</dd></dl>
+        </div>
+      </div>
+      <div class="opt-card"><header><span class="cat">E4 · Dynamic-length speculation</span><h4>Let confidence choose k per step</h4></header>
+        <div class="ob">
+          <p>Instead of a fixed 7-step draft unroll, branch the draft into a tree and verify adaptively: high-confidence spans accept long chains, uncertain spans fall back to k=1. Expected accepted tokens rise because \(\alpha\) varies per position:</p>
+          \[ E[\text{tokens}] = \frac{1 - \alpha^{k+1}}{1 - \alpha} \;\rightarrow\; \max_k \frac{1 - \alpha(x)^{k+1}}{1 - \alpha(x)} \]
+          <dl><dt>Expected gain</dt><dd>Better tail throughput on code/math where acceptance is bursty.</dd>
+          <dt>Risk</dt><dd>Tree verification kernels; scheduler complexity against the KV pool.</dd>
+          <dt>Evidence</dt><dd>SpecInfer / tree attention (Miao et al., 2024); EAGLE-2 dynamic drafts.</dd></dl>
+        </div>
+      </div>
+    </div>
+
+    <div class="note"><span class="tag">The meta-pattern</span>
+      Every card above is the same move: find where the architecture pays an <em>identity-matrix-shaped tax</em> (dense matrices treated as unstructured, states treated as sacred full precision, routers treated as omniscient) and replace it with the cheapest structure that preserves the guarantee that matters. That is what "altering the linear algebra" means operationally.
+    </div>
+  </div>
+</section>
+
+<!-- ================= CH 22 BENCHMARKS & CASE STUDIES ================= -->
+<section class="chapter" id="ch-bench" data-title="Benchmarks &amp; case studies">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 22</span><span>Results · receipts</span></div>
+    <h2 class="chap-title">Benchmarks &amp; case studies</h2>
+    <p class="lede">Where the architecture actually lands: frontier-model parity on reasoning and agentic classes, at a fraction of the cost per task — and four case studies that show the model operating on its own infrastructure, hardware, and science.</p>
+  </div>
+
+  <div class="prose">
+    <h3>Headline results</h3>
+    <div class="demo" id="demo-bench">
+      <div class="demo-head"><span class="dot"></span><span class="t">Seven benchmarks, three frontier models</span><span class="hint">hover bars · % scores</span></div>
+      <div class="demo-body"><div class="stage"></div></div>
+    </div>
+
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Domain</th><th>Benchmark</th><th>Kimi K3</th><th>Claude Fable 5</th><th>GPT-5.6 Sol</th></tr></thead>
+      <tbody>
+        <tr><td>Reasoning</td><td>GPQA Diamond</td><td class="num">93.5%</td><td class="num">92.6%</td><td class="num">94.1%</td></tr>
+        <tr><td>Coding</td><td>DeepSWE</td><td class="num">67.5%</td><td class="num">70.0%</td><td class="num">73.0%</td></tr>
+        <tr><td>Coding</td><td>Terminal-Bench 2.1</td><td class="num">88.3%</td><td class="num">88.0%</td><td class="num">88.8%</td></tr>
+        <tr><td>Coding</td><td>FrontierSWE</td><td class="num">81.2%</td><td class="num good">86.6%</td><td class="num">71.3%</td></tr>
+        <tr><td>Agentic</td><td>BrowseComp</td><td class="num good">91.2%</td><td class="num">88.0%</td><td class="num">90.4%</td></tr>
+        <tr><td>Vision</td><td>Math-Vision w/ tool</td><td class="num">97.8%</td><td class="num good">98.6%</td><td class="num">97.8%</td></tr>
+        <tr><td>Vision</td><td>ZeroBench w/ tool</td><td class="num">41.0%</td><td class="num good">46.0%</td><td class="num">35.0%</td></tr>
+      </tbody>
+    </table></div>
+
+    <h4>Third-party evaluations</h4>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Source</th><th>Rank</th><th>Score</th></tr></thead>
+      <tbody>
+        <tr><td>Artificial Analysis — Intelligence Index v4.1</td><td class="num">#4 of 580</td><td class="num">57.1</td></tr>
+        <tr><td>Vals AI — Vals Index</td><td class="num">#2 of 39</td><td class="num">74.7%</td></tr>
+        <tr><td>WebDev Arena — Elo</td><td class="num good">#1 of 99</td><td class="num">1,678</td></tr>
+        <tr><td>Text Arena — Elo</td><td class="num">#8 of 200</td><td class="num">1,486</td></tr>
+        <tr><td>Agent Arena</td><td class="num">#4 of 37</td><td class="num">9.1</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Cost efficiency — where the architecture pays off</h3>
+    <p>The hybrid attention and MXFP4 weights are not academic virtues; they show up as dollars. On BrowseComp, K3 posts the <strong>best score of the three at the lowest cost</strong> — the compression flywheel of <span style="color:var(--blue-deep)">Ch 19</span> converted directly into price-performance:</p>
+    <div class="demo" id="demo-cost">
+      <div class="demo-head"><span class="dot"></span><span class="t">BrowseComp: cost per task</span><span class="hint">log $ axis · accuracy annotated</span></div>
+      <div class="demo-body"><div class="stage"></div></div>
+    </div>
+    <p>The headline economics sit on BrowseComp: Kimi K3 retrieves at <strong>91.2% while paying $2.03 per task</strong>, against GPT-5.6 Sol at 90.4% for ~$4 and Claude Fable 5 at 88.0% for ~$20+ — best score in the set, smallest bill by an order of magnitude.</p>
+    <p>On Kimi Code Bench 2.0: K3 lands 4.0 points behind Claude Fable 5 at <strong>38% of its cost</strong>, and at high effort matches Claude Opus 4.8's max-effort score at <strong>~33% of its cost</strong>.</p>
+
+    <h4>Coverage</h4>
+    <p>Evaluated across four classes — <b>Reasoning &amp; Knowledge</b> (GPQA Diamond, CritPt, AA-LCR, HLE-Full), <b>Coding</b> (DeepSWE, ProgramBench, Terminal-Bench 2.1, FrontierSWE, SWE-Marathon, PostTrainBench, MLS-Bench-Lite, SciCode, and more), <b>Agentic</b> (BrowseComp, DeepSearchQA, Toolathlon, MCPMark, OSWorld, SpreadsheetBench, legal/finance suites, and more), and <b>Vision</b> (WorldVQA, OmniDocBench, Video-MME, MMMU-Pro, CharXiv, Math-Vision, ZeroBench, and more).</p>
+
+    <h3>Case studies — the model on its own stack</h3>
+    <div class="grid2">
+      <div class="card"><h4 style="margin-top:0">MiniTriton — the model writes its own compiler</h4>
+        <p>K3 built a compact Triton-like compiler: custom tile-level Python frontend and layout system, warp-level MLIR annotation/optimization layer, PTX code generation, a dual-mode tensor library with a PyTorch-like interface, reverse-mode autograd, NN modules, and NCCL primitives.</p>
+        <p>On an NVIDIA L20: from-scratch tensor-core matmul approaches cuBLAS (~90% of machine roof at the largest shapes); its DSL-level KDA prefill kernel <b>outperforms the matched Triton reference</b>; end-to-end GPT training tracks the PyTorch loss curve; full-model gradients match torch autograd to ≤10⁻⁴ (fp32 rounding).</p>
+      </div>
+      <div class="card"><h4 style="margin-top:0">GPU kernel optimization</h4>
+        <p>Tested on four representative kernels across an Hopper GPU and an alternative-vendor GPGPU:</p>
+        <div class="tblwrap" style="margin:10px 0 0"><table class="data">
+          <thead><tr><th>Kernel</th><th>Before</th><th>After</th><th>Δ</th></tr></thead>
+          <tbody>
+            <tr><td>AttnRes</td><td class="num">283.6 ms</td><td class="num">114.4 ms</td><td class="num good">−59.7%</td></tr>
+            <tr><td>DSA</td><td class="num">baseline</td><td class="num">—</td><td class="num good">−55.1%</td></tr>
+            <tr><td>KDA</td><td class="num">baseline</td><td class="num">—</td><td class="num good">−73.6%</td></tr>
+          </tbody>
+        </table></div>
+        <p style="margin:10px 0 0">Matched Claude Fable 5 (with fallback); outperformed Opus 4.8, GPT-5.6 Sol, GPT-5.5.</p>
+      </div>
+      <div class="card"><h4 style="margin-top:0">Chip design in 48 hours</h4>
+        <p>A single autonomous run designed an inference-chip prototype for a nano model: hybrid KDA + NoPE-MLA attention, block AttnRes (size 2), sigmoid MoE routing with 1 shared expert, group-wise INT4 (group 128) — using open-source EDA tools and the Nangate45 cell library. Within 4 mm²: <b>100 MHz</b>, <b>8,700+ tokens/s</b> decode (RTL-simulated), 1.46M standard cells, 0.277 MiB SRAM, INT4 MAC array with fused dequantization.</p>
+      </div>
+      <div class="card"><h4 style="margin-top:0">Coding for research — astrophysics</h4>
+        <p>Reproduced the I-Love-Q universal relations in computational astrophysics: reviewed 20+ papers with cross-validation, implemented the full numerical pipeline, evaluated <b>300+ equations of state</b>, identified inconsistencies in published formulas, wrote 3,000+ lines of Python and an interactive dashboard. Time: <b>~2 hours</b> vs 1–2 weeks for an experienced researcher.</p>
+      </div>
+      <div class="card"><h4 style="margin-top:0">Knowledge work at industrial scale</h4>
+        <p>AI ASIC industry research: an interactive website covering <b>42 years</b> of industry history via 120+ refinement rounds, 87 quarterly reports, 99 original PDFs (11,000+ pages), 2,800+ web searches, 1,100+ terminal queries. Gravitational-wave analysis: 391 GWTC-5 events with 20+ concurrent subagents, 7 scientific visualizations, 2 summary tables, a literature synthesis.</p>
+      </div>
+      <div class="card"><h4 style="margin-top:0">Video editing</h4>
+        <p>Produced a 3Blue1Brown-style motion-graphics explainer <b>of its own architecture</b>, and edited a teaser from 56 source clips — clip selection, motion-matched cuts, frame-accurate beat synchronization, audio processing. A model explaining itself, in its own medium.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= CH 23 REFERENCE & GLOSSARY ================= -->
+<section class="chapter" id="ch-reference" data-title="Reference card &amp; glossary">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 23</span><span>Appendix · keep this open</span></div>
+    <h2 class="chap-title">Reference card &amp; glossary</h2>
+    <p class="lede">The whole architecture in sixteen one-liners, then every term used on this site. Bookmark this chapter; everything else is elaboration.</p>
+  </div>
+
+  <div class="prose">
+    <h3>Quick reference card</h3>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Concept</th><th>One-line summary</th><th>Chapter</th></tr></thead>
+      <tbody>
+        <tr><td>KDA</td><td>Fixed-size recurrent state replaces the growing KV cache; delta-rule writes with bounded decay</td><td class="num">03</td></tr>
+        <tr><td>Gated MLA</td><td>Exact attention over a compressed latent KV cache, with a full-rank output gate and no positional encoding</td><td class="num">04</td></tr>
+        <tr><td>Hybrid Attention</td><td>3 KDA + 1 MLA per block — 75% linear-cost layers, 25% exact global passes</td><td class="num">05</td></tr>
+        <tr><td>AttnRes</td><td>Each layer attends over all previous block representations, not just its predecessor</td><td class="num">06</td></tr>
+        <tr><td>Stable LatentMoE</td><td>896 half-width experts, 16 active per token, stabilized by RMSNorm + SiTU-GLU + QB</td><td class="num">07</td></tr>
+        <tr><td>SiTU-GLU</td><td>Soft-capped activation: |f| ≤ 100 guaranteed, SwiGLU-like near the origin</td><td class="num">08</td></tr>
+        <tr><td>Quantile Balancing</td><td>Router bias set from the margin quantile — hits the target expert load exactly</td><td class="num">09</td></tr>
+        <tr><td>Per-Head Muon</td><td>Newton–Schulz orthogonalization applied independently per attention head</td><td class="num">10</td></tr>
+        <tr><td>MoonViT-V2</td><td>Vision encoder trained from scratch with next-token prediction; matches SigLIP-initialized baselines</td><td class="num">11</td></tr>
+        <tr><td>MXFP4 QAT</td><td>4-bit expert weights, 8-bit activations, quantization-aware from SFT through RL</td><td class="num">15</td></tr>
+        <tr><td>EAGLE-3 draft</td><td>MTP layer fine-tuned into a speculative decoder, trained with the LK loss for acceptance</td><td class="num">16</td></tr>
+        <tr><td>FlashKDA</td><td>CUTLASS kernel overlapping intra-chunk compute with cross-chunk state propagation</td><td class="num">17</td></tr>
+        <tr><td>KCP</td><td>Context parallelism via fixed-size (M, S̄) fragments — comms independent of sequence length</td><td class="num">17</td></tr>
+        <tr><td>MoonEP</td><td>Perfectly balanced expert parallelism with ≤ E/R redundant experts per rank</td><td class="num">17</td></tr>
+        <tr><td>AgentENV</td><td>Firecracker microVM sandboxes: 133 ms checkpoint, 49 ms resume, fork for judging</td><td class="num">18</td></tr>
+        <tr><td>MiniTriton</td><td>Model-written Triton-like compiler; KDA prefill kernel beats the Triton reference</td><td class="num">22</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Glossary</h3>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th style="width:190px">Term</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td>KV cache</td><td>Stored keys and values of past tokens that full attention must keep to attend backward; grows linearly with context.</td></tr>
+        <tr><td>Latent</td><td>A compressed vector representation (here: of keys/values, or of the token entering the experts).</td></tr>
+        <tr><td>Delta rule</td><td>Write-then-erase memory update: write the new pattern, remove its projection from the old state along the same key direction.</td></tr>
+        <tr><td>Chunkwise form</td><td>Reformulation processing tokens in blocks — parallel inside a chunk, recurrent across chunks.</td></tr>
+        <tr><td>UT transform</td><td>Algebraic trick rewriting the chunk output so all within-chunk work becomes dense matmuls against a pseudo-value.</td></tr>
+        <tr><td>NoPE</td><td>No Position Encoding — no RoPE/ALiBi; position information arrives implicitly via KDA's recurrence.</td></tr>
+        <tr><td>Top-k routing</td><td>Router selects the k highest-scoring experts for each token; outputs are combined weighted by router probabilities.</td></tr>
+        <tr><td>Auxiliary loss</td><td>Extra loss term penalizing expert-load imbalance — effective but taxes model quality.</td></tr>
+        <tr><td>Margin</td><td>How far a token's (biased) score for an expert sits above that token's selection cutoff.</td></tr>
+        <tr><td>Quantile</td><td>The value below which a given fraction of a distribution falls; QB sets biases from the (1−k/n)-quantile of margins.</td></tr>
+        <tr><td>Newton–Schulz</td><td>A matrix iteration that drives singular values toward 1 while keeping singular vectors — approximate orthogonalization.</td></tr>
+        <tr><td>Orthogonalization</td><td>Rescaling a matrix so its directions contribute equally; equalizes update magnitudes in Muon.</td></tr>
+        <tr><td>Pixel shuffle</td><td>Rearranging spatial pixels into channel dimensions; the 2×2 version cuts visual tokens 4×.</td></tr>
+        <tr><td>TPP</td><td>Tokens-per-parameter — the data-size-to-model-size ratio tuned in scaling-law studies.</td></tr>
+        <tr><td>WSD</td><td>Warmup-Stable-Decay learning-rate schedule: flat plateau, then a steep cooldown.</td></tr>
+        <tr><td>Cosine decay</td><td>Learning rate follows a half-cosine from peak to near zero; K3's scaling study found it beats WSD at each one's own optimum.</td></tr>
+        <tr><td>MTP</td><td>Multi-Token Prediction — an extra head trained to predict several tokens ahead; reused as the EAGLE-3 draft layer.</td></tr>
+        <tr><td>Speculative decoding</td><td>A cheap draft proposes several tokens; the target verifies them in one parallel pass.</td></tr>
+        <tr><td>Acceptance rate</td><td>Probability a drafted token is kept: Σₓ min(p(x), q(x)) over the vocabulary.</td></tr>
+        <tr><td>MicroVM</td><td>Hardware-virtualized micro sandbox (Firecracker) — VM-grade isolation with container-grade startup speed.</td></tr>
+        <tr><td>Prefix caching</td><td>Reusing cached computation for shared prompt prefixes; K3 matches them by chained 512-token hashes.</td></tr>
+        <tr><td>Hash block</td><td>The 512-token unit of prefix identity inside a 6,144-token physical cache page.</td></tr>
+        <tr><td>WarpDecode</td><td>Token-centric decode kernel: each warp streams weights for one output neuron — efficient at small batch.</td></tr>
+        <tr><td>Partial rollout</td><td>RL scheme that starts policy optimization once a fraction ρ of trajectories finish; the rest resume next iteration.</td></tr>
+        <tr><td>GRM</td><td>Generative Reward Model — a judge that reads outputs, writes a rubric, scores against it; tournament-style comparisons.</td></tr>
+        <tr><td>MOPD</td><td>Multi-Teacher On-Policy Distillation — merges 9 domain×effort experts into one model via a clipped teacher-student ratio reward.</td></tr>
+        <tr><td>MXFP4 / MXFP8</td><td>Microscaling formats: values in small blocks share an exponent scale; 4- and 8-bit storage respectively.</td></tr>
+        <tr><td>Context parallelism</td><td>Splitting one long sequence across GPUs; KCP makes its communication fixed-size for KDA.</td></tr>
+        <tr><td>Redundant expert</td><td>A copy of an expert placed on an extra rank so every rank receives exactly S·K tokens (MoonEP).</td></tr>
+        <tr><td>Roofline</td><td>Performance model: you are bandwidth-bound below the machine's compute-per-byte slope, compute-bound above it.</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="note"><span class="tag">Where to go next</span>
+      Want the mechanisms again with more depth? Re-read <a href="#ch-kda">Ch 03 (KDA)</a> and <a href="#ch-optlab">Ch 21 (Optimization Lab)</a> in Researcher mode. Want the systems view? <a href="#ch-systems">Ch 17</a> and <a href="#ch-serving">Ch 18</a>. Want to argue with the analysis? <a href="#ch-bottlenecks">Ch 20</a> is where the counterarguments live.
+    </div>
+  </div>
+</section>

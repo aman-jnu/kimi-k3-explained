@@ -1,0 +1,177 @@
+<!-- ================= CH 10 EXPERIMENTS I — THEORY VALIDATION ================= -->
+<section class="chapter" id="ch-expval" data-title="Experiments I — checking the math">
+  <div class="chapter-head reveal"><div class="chap-tag"><span class="no">CH 10</span><span>Experiments · theory meets data</span></div><h2 class="chap-title">Experiments I: crash-testing the math</h2><p class="lede">Chapters 03–09 made promises on paper. Now 101,000 real OpenAI embeddings meet a single A100 — and every measured error lands inside the proven envelope: the unbiased estimator stays unbiased at every bit-width, and the MSE bias behaves exactly as derived.</p></div>
+
+  <div class="prose">
+    <h3>The setup: real embeddings, zero tuning</h3>
+    <p>The validation protocol is deliberately boring. Take the <strong>DBpedia Entities</strong> dataset, encoded into \(d = 1536\) dimensions with <strong>OpenAI3 embeddings</strong> — ordinary production-style text vectors, not a toy distribution. Randomly sample <strong>100,000 points</strong> as the training set (the corpus to be quantized) and hold out <strong>1,000 distinct entries</strong> as the query set. Quantize the training set with both TurboQuant variants — <strong>TurboQuant-MSE</strong>, built to minimize reconstruction error, and <strong>TurboQuant-Prod</strong>, built to be unbiased for inner products — then measure the distortion in inner-product estimation \(\langle y, x \rangle \approx \langle y, \tilde{x} \rangle\) across bit-widths. Every experiment in the paper runs on a <strong>single NVIDIA A100</strong> GPU.</p>
+    <p>Nothing is fit to this data. The codebooks come from Ch. 04's density, the rotation from Ch. 03's random Gaussian matrix. That is the point: the experiment is a pure check of whether the theorems survive contact with real data.</p>
+
+    <div class="analogy">
+      <span class="tag">Analogy · the crash-test cage</span>
+      <p>A car's safety cage is rated by driving it into walls at increasing speeds and checking that the crumple zones deform along the engineered lines. Theory drew the crumple lines (Ch. 05–09); these experiments are the wall. The interesting question was never "did it survive?" but "did it bend exactly where the blueprint said?" — and at every bit-width, it did.</p>
+    </div>
+
+    <h3>Finding 1 — the anatomy of bias and variance (Figs. 1–2)</h3>
+    <p><strong>Figure 1</strong> histograms the inner-product error \(\langle y,x\rangle - \langle y,\tilde{x}\rangle\) over the query-to-database pairs, for bit-widths \(b = 1\) through 4. The two variants could not look more different:</p>
+    <ul>
+      <li><strong>TurboQuant-Prod:</strong> the histogram is <strong>centered at zero at every bit-width</strong> — symmetric, no systematic lean. Its error is pure noise, and noise averages out across millions of attention logits.</li>
+      <li><strong>TurboQuant-MSE:</strong> at \(b = 1\) the histogram is <strong>shifted entirely off zero</strong> — the \(2/\pi \approx 0.64\) shrinkage of Ch. 06, visible to the naked eye. As \(b\) grows the lump slides back and recenters, the bias fading exactly as the theory said it would.</li>
+    </ul>
+    <p><strong>Figure 2</strong> then freezes \(b = 2\) and re-runs the histogram on four slices of data with increasing similarity — average inner product 0.01, 0.06, 0.10, 0.17. Prod's spread <strong>does not move</strong>: its variance is constant no matter how correlated the data is. MSE's center <strong>drifts right</strong>: the more the data's vectors align with each other, the larger its bias becomes. That is precisely the asymmetry the proofs predict — variance is a property of the estimator alone, while bias is a property of the estimator <em>times</em> the data it is fed.</p>
+
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Observation</th><th>TurboQuant-Prod (Fig. 1a, 2a)</th><th>TurboQuant-MSE (Fig. 1b, 2b)</th></tr></thead>
+      <tbody>
+        <tr><td>Error histogram center, b = 1…4</td><td class="good">centered at zero at every b</td><td class="bad">off zero at b = 1; recenters as b grows</td></tr>
+        <tr><td>Variance vs data's average IP (b = 2)</td><td class="good">constant — data-independent</td><td>roughly stable</td></tr>
+        <tr><td>Bias vs data's average IP (b = 2)</td><td class="good">none exists</td><td class="bad">grows with average IP (0.01 → 0.17)</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Finding 2 — inside the envelope (Fig. 3)</h3>
+    <p>Finally the paper averages the error at each bit-width \(b = 1 \dots 5\) and plots it on log axes against the two kinds of curve proved earlier: the <strong>lower bounds</strong> from Ch. 09 (limits nobody can beat) and the <strong>upper bounds</strong> from Ch. 05 and Ch. 07 (what TurboQuant actually guarantees). The measured points land <em>between</em> the curves for both metrics — the guarantee is tight enough to be useful and honest enough to bind. On the inner-product panel the paper highlights a crossover: at low bit-widths <strong>Prod wins</strong> (MSE's bias dominates there), but as \(b\) grows the bias fades and MSE <strong>catches up</strong>, ultimately edging ahead at the largest bit-widths.</p>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>How to read the chart below. Every point on the <strong>grey dashed line</strong> is a "nobody can do better than this" statement. Every point on the <strong>blue line</strong> is a "TurboQuant is never worse than this" statement. A quantizer whose measured error lands between them is provably near-optimal — never more than \(2.72\times\) off the best imaginable quantizer at that bit-width, at every bit-width, with no calibration data.</p>
+    </div>
+
+    <h4>The envelope, numerically</h4>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Bit-width</th><th>MSE lower \(4^{-b}\)</th><th>MSE upper \(\frac{\sqrt{3}\,\pi}{2}\cdot 4^{-b}\)</th><th>IP lower \(4^{-b}/d\)</th><th>IP upper \(\sqrt{3}\,\pi^{2}4^{-b}/d\)</th></tr></thead>
+      <tbody>
+        <tr><td>b = 1</td><td class="num">0.25</td><td class="num">0.6802</td><td class="num">1.628e-4</td><td class="num">2.782e-3</td></tr>
+        <tr><td>b = 2</td><td class="num">0.0625</td><td class="num">0.1700</td><td class="num">4.069e-5</td><td class="num">6.955e-4</td></tr>
+        <tr><td>b = 3</td><td class="num">0.01563</td><td class="num">0.04251</td><td class="num">1.017e-5</td><td class="num">1.739e-4</td></tr>
+        <tr><td>b = 4</td><td class="num">3.906e-3</td><td class="num">1.063e-2</td><td class="num">2.543e-6</td><td class="num">4.347e-5</td></tr>
+        <tr><td>b = 5</td><td class="num">9.766e-4</td><td class="num">2.657e-3</td><td class="num">6.358e-7</td><td class="num">1.087e-5</td></tr>
+      </tbody>
+    </table></div>
+    <p>Each extra bit quarters both bounds — the \(4^{-b}\) law made visible. The IP columns simply divide by \(d = 1536\): inner-product error shrinks with dimension, which is why quantizing high-dimensional embeddings is <em>easier</em> than the bit count suggests.</p>
+
+    <div class="note"><span class="tag">What the demo shows — and what it does not</span>
+      The chart renders the <strong>envelope itself</strong>: the proven lower and upper curves, plus the exact numerically-solved small-\(b\) constants (0.36, 0.117, 0.03, 0.009 for MSE; divided by \(d = 1536\) for the inner-product panel). It does not re-simulate the paper's 100,000-point run — the claim to check against is geometric: measured errors in Fig. 3 sit between the dashed and solid curves at every \(b\). On the inner-product panel the general-\(b\) guarantee carries the larger constant \(\sqrt{3}\,\pi^{2}\) — the price of chaining through the MSE stage — while the amber refined constants hug the measurements far more tightly; the paper publishes both for exactly this reason.
+    </div>
+
+    <div class="demo" id="demo-bounds">
+      <div class="demo-head"><span class="dot"></span><span class="t">The proven envelope, bit by bit</span><span class="hint">pick b · hover the curves</span></div>
+      <div class="demo-body cols">
+        <div class="stage"><svg id="boundsSvg" class="plot" role="img" aria-label="Two stacked log-scale panels showing the theoretical lower and upper distortion bounds for MSE and inner-product estimation across bit-widths 1 to 5, with exact small-bit constants marked"></svg></div>
+        <div class="ctrl">
+          <label class="row"><span class="lab">Bit-width <span class="val" id="boundsBVal">b = 2</span></span></label>
+          <div class="seg" id="boundsB"><button data-b="1">1</button><button class="on" data-b="2">2</button><button data-b="3">3</button><button data-b="4">4</button><button data-b="5">5</button></div>
+          <div class="legend">
+            <span class="k"><span class="line-sw" style="background:#898781"></span>lower bound (floor)</span>
+            <span class="k"><span class="line-sw" style="background:#2a78d6"></span>upper bound (guarantee)</span>
+            <span class="k"><span class="swatch" style="background:#eda100"></span>exact small-b constant</span>
+          </div>
+          <div class="readout" id="boundsReadout"></div>
+        </div>
+      </div>
+    </div>
+    <p class="eq-note" style="margin-top:-0.4em">Top panel: MSE distortion \(D_{\mathrm{mse}}\). Bottom panel: inner-product distortion \(D_{\mathrm{prod}}\), with \(d = 1536\). Grey dashed = lower bounds \(4^{-b}\) and \(4^{-b}/d\); blue = the TurboQuant guarantees \(\frac{\sqrt{3}\,\pi}{2}\cdot 4^{-b}\) and \(\sqrt{3}\,\pi^{2}\cdot 4^{-b}/d\); amber = exact refined constants. In the paper's Fig. 3 the measured curves land between the grey and blue curves at every bit-width.</p>
+
+    <details class="derive lvl lvl-phd"><summary>Where each curve comes from</summary><div class="body">
+      <p><b>Lower bounds (Ch. 09).</b> Theorem 3 pigeonholes over coordinates: some coordinate \(j\) must suffer \(\mathbb{E}\bigl[\langle e_j, x - Q^{-1}(Q(x))\rangle^2\bigr] \ge \frac{1}{d}\cdot\frac{1}{4^b}\), which caps how well <em>any</em> quantizer can do — \(4^{-b}\) for MSE, \(4^{-b}/d\) for inner products. Sphere-packing arguments give comparable (slightly larger) constants for worst-case VQ distortion, but Theorem 3's expected-distortion form matches the upper bounds' shape, which is why it is the right yardstick here.</p>
+      <p><b>Upper bounds (Ch. 05, 07).</b> Theorem 1: \(D_{\mathrm{mse}} \le \frac{\sqrt{3}\,\pi}{2}\cdot 4^{-b} \approx 2.72\cdot 4^{-b}\). Theorem 2: \(D_{\mathrm{prod}} \le \frac{\sqrt{3}\,\pi}{2d}\cdot 4^{-b}\). Both data-oblivious — no calibration, no assumptions on \(x\).</p>
+      <p><b>Amber constants.</b> For \(b \le 4\) the optimal scalar cost \(C(f_X, b)\) of Eq. (4) is solved numerically rather than asymptotically: 0.36, 0.117, 0.03, 0.009 (per Ch. 04–05). The inner-product panel divides by \(d = 1536\): 1.022e-3, 3.646e-4, 1.172e-4, 3.060e-5.</p>
+    </div></details>
+
+    <p>That closes the theory audit: unbiased where promised, bounded where promised. The next two chapters ask the question a reviewer actually cares about — does any of this survive inside a real language model?</p>
+  </div>
+</section>
+
+<!-- ================= CH 11 EXPERIMENTS II — KV CACHE ================= -->
+<section class="chapter" id="ch-kvcache" data-title="Experiments II — KV cache at 2.5 bits">
+  <div class="chapter-head reveal"><div class="chap-tag"><span class="no">CH 11</span><span>Experiments · deployment</span></div><h2 class="chap-title">Experiments II: the KV cache at 2.5 bits</h2><p class="lede">A language model stores every token it has ever read. Squeeze that memory more than fourfold and nothing breaks: needle-in-a-haystack recall is identical to full precision, and end-to-end generation scores match the uncompressed model on two different LLMs — with the same untouched recipe.</p></div>
+
+  <div class="prose">
+    <h3>The deployment target</h3>
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Recall the bottleneck from Ch. 01–02: a decoder LLM keeps a <strong>KV cache</strong> — key and value vectors for every token at every layer — and that cache grows linearly with context length until it, not the weights, is the memory bottleneck. Compression is only safe if it preserves <strong>geometry</strong>, because attention <em>is</em> inner products between these vectors. The cleanest way to test that end-to-end is the <strong>Needle-In-A-Haystack test</strong>: hide one sentence (the "needle") somewhere inside a long document (the "haystack"), ask the model to retrieve it, and score how often it succeeds — the <strong>recall score</strong>. If quantization smudged the geometry, the needle would be lost. The paper runs this on <strong>Llama-3.1-8B-Instruct</strong> with documents from <strong>4k to 104k tokens</strong>, comparing against PolarQuant, SnapKV, PyramidKV and KIVI, every method tuned to a <strong>0.25 memory compression ratio</strong> — only 25% of the full cache retained, roughly 4× compression.</p>
+    </div>
+
+    <div class="analogy">
+      <span class="tag">Analogy · shredder versus photocopier</span>
+      <p>Eviction methods (SnapKV, PyramidKV) are a shredder: decide which pages of the file matter, destroy the rest, and hope nothing asked about them later. Quantization is a photocopier: keep <em>every</em> page, just at reduced toner quality. A good copy still answers every question; a shredded file cannot. The experiment below shows what happens when the copy is made by a method with a geometric guarantee — the copy is so faithful the model cannot tell it from the original.</p>
+    </div>
+
+    <div class="demo" id="demo-niah">
+      <div class="demo-head"><span class="dot"></span><span class="t">Needle-In-A-Haystack — average recall</span><span class="hint">hover the bars</span></div>
+      <div class="demo-body cols">
+        <div class="stage"><svg id="niahSvg" class="plot" role="img" aria-label="Horizontal bar chart of Needle-In-A-Haystack recall scores for six methods, from SnapKV at 0.858 up to TurboQuant and Full-Precision tied at 0.997"></svg></div>
+        <div class="ctrl">
+          <div class="legend">
+            <span class="k"><span class="swatch" style="background:#2a78d6"></span>TurboQuant</span>
+            <span class="k"><span class="swatch" style="background:rgba(42,120,214,.45)"></span>baselines</span>
+            <span class="k"><span class="swatch" style="background:#a7a59d"></span>full precision</span>
+          </div>
+          <div class="readout" id="niahReadout"></div>
+        </div>
+      </div>
+    </div>
+    <p class="eq-note" style="margin-top:-0.4em">Average recall over the 4k–104k token sweep (Fig. 4 of the paper; per-depth and per-length heatmaps in the paper all tell the same story). TurboQuant runs at more than 4× compression.</p>
+
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Method</th><th>Strategy</th><th>Recall score</th></tr></thead>
+      <tbody>
+        <tr><td>SnapKV</td><td>token eviction</td><td class="num bad">0.858</td></tr>
+        <tr><td>PyramidKV</td><td>token eviction</td><td class="num bad">0.895</td></tr>
+        <tr><td>KIVI</td><td>scalar quantization (no formal guarantee)</td><td class="num">0.981</td></tr>
+        <tr><td>PolarQuant</td><td>quantization with theoretical guarantee</td><td class="num">0.995</td></tr>
+        <tr><td>Full-Precision</td><td>no compression (16-bit cache)</td><td class="num">0.997</td></tr>
+        <tr><td><strong>TurboQuant</strong></td><td>quantization with theoretical guarantee · &gt;4× compressed</td><td class="num good">0.997</td></tr>
+      </tbody>
+    </table></div>
+
+    <p>Read the table as three tiers. The <strong>eviction</strong> methods lose the most — deleted tokens stay deleted, so deep-context recall suffers. <strong>KIVI</strong>, a heuristic scalar quantizer, does better but still leaks recall. The two methods carrying <strong>formal guarantees</strong> — PolarQuant and TurboQuant — sit at the top, and TurboQuant's 0.997 is <strong>identical to the full-precision model</strong> at more than 4× compression. This is Ch. 10's envelope paying rent: the guaranteed quantizers are exactly the ones that do not damage retrieval.</p>
+
+    <h3>End-to-end generation on LongBench-E</h3>
+    <p>Recall is a probe; generation is the job. <strong>LongBench</strong> spans the realistic long-text workload — single- and multi-document question answering, summarization, few-shot learning, synthetic tasks, and code completion. The paper evaluates on <strong>LongBench-E</strong>, a subset with a more uniform length distribution, so no method can win by being good at only short contexts. Both <strong>Llama-3.1-8B-Instruct</strong> and <strong>Ministral-7B-Instruct</strong> are tested, against the same baselines as before.</p>
+
+    <div class="grid3">
+      <div class="statcard"><div class="big">50.06 = 50.06</div><div class="sub">Llama avg · full cache vs TQ 3.5-bit</div></div>
+      <div class="statcard"><div class="big">49.44</div><div class="sub">TQ 2.5-bit avg · only −0.62 vs full</div></div>
+      <div class="statcard"><div class="big">49.62</div><div class="sub">Ministral TQ 2.5-bit · full scores 49.89</div></div>
+    </div>
+
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Method</th><th>KV size</th><th>SingleQA</th><th>MultiQA</th><th>Summarization</th><th>Few shot</th><th>Synthetic</th><th>Code</th><th>Average</th></tr></thead>
+      <tbody>
+        <tr><td colspan="9" style="font-family:var(--font-mono);font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-2);background:var(--paper-deep)"><strong>Llama-3.1-8B-Instruct</strong></td></tr>
+        <tr><td>Full Cache</td><td class="num">16</td><td class="num">45.29</td><td class="num">45.16</td><td class="num">26.55</td><td class="num">68.38</td><td class="num">59.54</td><td class="num">46.28</td><td class="num"><strong>50.06</strong></td></tr>
+        <tr><td>KIVI</td><td class="num">3</td><td class="num">43.38</td><td class="num">37.99</td><td class="num">27.16</td><td class="num">68.38</td><td class="num">59.50</td><td class="num">44.68</td><td class="num bad">48.50</td></tr>
+        <tr><td>KIVI</td><td class="num">5</td><td class="num">45.04</td><td class="num">45.70</td><td class="num">26.47</td><td class="num">68.57</td><td class="num">59.55</td><td class="num">46.41</td><td class="num">50.16</td></tr>
+        <tr><td>PolarQuant</td><td class="num">3.9</td><td class="num">45.18</td><td class="num">44.48</td><td class="num">26.23</td><td class="num">68.25</td><td class="num">60.07</td><td class="num">45.24</td><td class="num">49.78</td></tr>
+        <tr><td>TurboQuant (ours)</td><td class="num">2.5</td><td class="num">44.16</td><td class="num">44.96</td><td class="num">24.80</td><td class="num">68.01</td><td class="num">59.65</td><td class="num">45.76</td><td class="num">49.44</td></tr>
+        <tr><td>TurboQuant (ours)</td><td class="num">3.5</td><td class="num">45.01</td><td class="num">45.31</td><td class="num">26.00</td><td class="num">68.63</td><td class="num">59.95</td><td class="num">46.17</td><td class="num good">50.06</td></tr>
+        <tr><td colspan="9" style="font-family:var(--font-mono);font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-2);background:var(--paper-deep)"><strong>Ministral-7B-Instruct</strong></td></tr>
+        <tr><td>Full Cache</td><td class="num">16</td><td class="num">47.53</td><td class="num">49.06</td><td class="num">26.09</td><td class="num">66.83</td><td class="num">53.50</td><td class="num">47.90</td><td class="num"><strong>49.89</strong></td></tr>
+        <tr><td>TurboQuant (ours)</td><td class="num">2.5</td><td class="num">48.38</td><td class="num">49.22</td><td class="num">24.91</td><td class="num">66.69</td><td class="num">53.17</td><td class="num">46.83</td><td class="num good">49.62</td></tr>
+      </tbody>
+    </table></div>
+    <p class="eq-note" style="margin-top:-0.4em">Table 1 of the paper — LongBench-V1 results via the length-balanced LongBench-E subset. KV size is bits per cache element.</p>
+
+    <p>The parity lines worth underlining. On Llama, TurboQuant at <strong>3.5 bits averages 50.06 — exactly the full cache's 50.06</strong> — while KIVI needs 5 bits to reach 50.16 and manages only 48.50 at 3 bits; PolarQuant lands at 49.78 using 3.9 bits. Drop TurboQuant to <strong>2.5 bits and the average is 49.44, just −0.62</strong> below the unquantized model, still ahead of 3-bit KIVI by nearly a full point. On Ministral, the same untouched recipe at <strong>2.5 bits scores 49.62 against the full cache's 49.89</strong> — and it actually <em>beats</em> full precision on single-document QA (48.38 vs 47.53) and multi-document QA (49.22 vs 49.06). The per-task wobble is normal benchmark noise (summarization dips slightly on both models); the averages are what survive.</p>
+
+    <h3>Where 2.5 bits comes from</h3>
+    <div class="mathblock">
+      <div class="mtitle">The 2.5-bit trick · outlier-aware channel split</div>
+      \[ \frac{32 \times 3 \;+\; 96 \times 2}{128} \;=\; \frac{96 + 192}{128} \;=\; 2.5 \text{ effective bits per channel} \]
+      <p class="eq-note">Split the 128 channels into an <b>outlier set</b> (32 channels, quantized at 3 bits) and a <b>regular set</b> (96 channels at 2 bits), running two independent instances of TurboQuant. A different split ratio yields the 3.5-bit configuration. This outlier treatment is consistent with prior work such as RotateKV.</p>
+    </div>
+    <details class="derive lvl lvl-eng"><summary>The compression arithmetic, honestly</summary><div class="body">
+      <p>Against a 16-bit cache, 3.5 bits per element is a \(16/3.5 \approx 4.6\times\) reduction and 2.5 bits is \(6.4\times\) — which is why the paper states the total compression of the quantized vectors as <strong>at least \(4.5\times\)</strong>: the claim is conservative enough to hold even for the pricier 3.5-bit configuration. Non-integer bit-widths are free for TurboQuant in a way they are not for hardware-friendly uniform quantizers: the "bit-width" is just a choice of codebook per channel group, and nothing about the lookup requires \(2^b\) to be a power of two per tensor.</p>
+    </div></details>
+
+    <h3>The streaming difference</h3>
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <p>One quiet line in the paper separates it from both KIVI and PolarQuant: those methods <strong>leave generated tokens unquantized</strong>, so during streaming decoding part of the cache silently stays at full precision — memory that grows with every emitted token. TurboQuant applies quantization <strong>even during the streaming generation process</strong>. The 2.5-bit figure is not an average that hides a 16-bit tail; it is what the cache actually costs, token after token. For an online method this is the whole game — Ch. 02's "identical for the first vector and the billionth" promise, kept where it is hardest.</p>
+    </div>
+
+    <div class="note"><span class="tag">Closing the loop</span>
+      Theory said: rotate, look up, and distortion lands within \(2.72\times\) of the floor — with <strong>no calibration data</strong>. The experiments agreed on synthetic-grade embeddings (Ch. 10), and now on two different production LLMs, <strong>unchanged</strong>. No per-model tuning, no codebook training, no re-implementation between Llama-3.1-8B-Instruct and Ministral-7B-Instruct: the same recipe, the same codebooks, the same guarantees. That transferability — not any single number in the tables — is the strongest evidence the theory was load-bearing.
+    </div>
+  </div>
+</section>
+

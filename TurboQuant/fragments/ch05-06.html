@@ -1,0 +1,112 @@
+<!-- ================= CH 05 ALGORITHM 1 ================= -->
+<section class="chapter" id="ch-algo1" data-title="TurboQuant-MSE — Algorithm 1 &amp; Theorem 1">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 05</span><span>Algorithm · the MSE quantizer</span></div>
+    <h2 class="chap-title">TurboQuant-MSE: four lines and a theorem</h2>
+    <p class="lede">Rotation in, lookup, rotate back. That is the entire algorithm — and its distortion lands within \(\sqrt{3}\,\pi/2 \approx 2.72\) of information theory's floor, for any input ever.</p>
+  </div>
+
+  <div class="prose">
+    <h3>The algorithm</h3>
+    <div class="ascii"><span class="c-dim">// setup once (data-independent)</span>
+Π ← random rotation (QR of iid Gaussian)      <span class="c-dim">// R^{d×d}, orthogonal</span>
+c₁…c_{2^b} ← Lloyd–Max codebook for f_X        <span class="c-dim">// precomputed table</span>
+
+<span class="c-b">Quant(x):</span>   y ← Π·x                            <span class="c-dim">// rotate</span>
+            idx_j ← argmin_k |y_j − c_k| ∀j     <span class="c-w">// d lookups → b-bit indices</span>
+<span class="c-b">DeQuant(idx):</span> ỹ_j ← c_{idx_j};  x̃ ← Πᵀ·ỹ         <span class="c-dim">// unrotate</span></div>
+    <p>Cost: one rotation \(O(d^2)\) plus \(d\) nearest-centroid searches — fully vectorizable, no branches, no data-dependent control flow. Dequantization is a gather plus another rotation. Nothing here can be slow on a GPU.</p>
+
+    <h3>Theorem 1 — the guarantee</h3>
+    <div class="mathblock">
+      <div class="mtitle">Performance guarantee · TurboQuant-MSE</div>
+      \[ D_{\mathrm{mse}} = \mathbb{E}\bigl[\|x - \tilde{x}\|_2^2\bigr] \;\le\; \frac{\sqrt{3}\,\pi}{2}\cdot 4^{-b} \;\approx\; 2.72 \cdot 4^{-b} \]
+      <p class="eq-note">Refined small-bit values: b=1 → <b>0.36</b>, b=2 → <b>0.117</b>, b=3 → <b>0.03</b>, b=4 → <b>0.009</b>. Each extra bit quarters the error.</p>
+    </div>
+
+    <details class="derive lvl lvl-phd"><summary>Full proof · why the constant is √3·π/2</summary><div class="body">
+      <p><b>Step 1 · rotations are isometries.</b> With \(y = \Pi x\) and \(\tilde{y}\) its quantized version, \(\|x-\tilde{x}\|^2 = \|\Pi x - \tilde{y}\|^2 = \|y - \tilde{y}\|^2\).</p>
+      <p><b>Step 2 · coordinates are interchangeable.</b> Every coordinate of a uniform sphere point has the same law \(f_X\) and is quantized by the same codebook:</p>
+      \[ D_{\mathrm{mse}} = \sum_{j=1}^{d}\mathbb{E}\bigl[|y_j - c_{\mathrm{idx}_j}|^2\bigr] = d\cdot\mathbb{E}\bigl[|y_1 - c_{\mathrm{idx}_1}|^2\bigr]. \]
+      <p><b>Step 3 · nearest-centroid is optimal.</b> Snapping each coordinate to its closest centroid makes the per-coordinate cost exactly the optimal k-means value \(C(f_X, b)\) from Eq. (4), so \(D_{\mathrm{mse}} = d\cdot C(f_X, b)\).</p>
+      <p><b>Step 4 · bounding C.</b> For small \(b\in\{1,2,3,4\}\): solve Eq. (4) numerically → 0.36/d, 0.117/d, 0.03/d, 0.009/d. For larger \(b\): the Panter–Dite high-resolution formula,</p>
+      \[ C(f_X,b) \;\le\; \frac{1}{12}\Bigl(\int f_X(x)^{1/3}\,dx\Bigr)^{3} \cdot 4^{-b}. \]
+      <p>For the Gaussian limit \(f_X \to \mathcal{N}(0,\sigma^2)\) with \(\sigma^2 = 1/d\): \(\int f^{1/3}dx = \sqrt{6}\,(2\pi)^{1/3}\sigma^{2/3}\); cubing and dividing by 12 yields exactly \(\frac{\sqrt{3}\,\pi}{2}\sigma^2\). Hence \(D_{\mathrm{mse}} \le \frac{\sqrt{3}\pi}{2}4^{-b}\). ∎</p>
+    </div></details>
+
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <p><b>Non-unit vectors:</b> store \(\|x\|\) once in FP32 alongside the bits; dequantize the direction and multiply back. One extra scalar per vector — negligible against \(b\cdot d\) bits.</p>
+    </div>
+
+    <div class="demo" id="demo-mseplay">
+      <div class="demo-head"><span class="dot"></span><span class="t">Quantize a real vector</span><span class="hint">change b · reroll · compare theory</span></div>
+      <div class="demo-body cols">
+        <div class="stage"><canvas id="mseCanvas" height="280"></canvas></div>
+        <div class="ctrl">
+          <label class="row"><span class="lab">Bit-width <span class="val" id="mseBVal">2 bits</span></span></label>
+          <div class="seg" id="mseB"><button data-b="1">1</button><button class="on" data-b="2">2</button><button data-b="3">3</button><button data-b="4">4</button></div>
+          <div class="seg"><button id="mseReroll">New vector</button><button id="mseAuto">Auto ×50</button></div>
+          <label class="row" style="flex-direction:row;align-items:center;gap:8px;display:flex"><input type="checkbox" id="mseShowRot" checked style="width:auto"> <span style="font-size:13px;color:var(--ink-2)">show rotated coordinates</span></label>
+          <div class="readout" id="mseReadout"></div>
+        </div>
+      </div>
+    </div>
+    <p class="eq-note" style="margin-top:-0.4em">Measured MSE (averaged over rerolls) should track the refined theoretical values — this demo re-implements Algorithm 1 at \(d = 24\) with Gaussian-limit codebooks.</p>
+  </div>
+</section>
+
+<!-- ================= CH 06 BIAS ================= -->
+<section class="chapter" id="ch-bias" data-title="The bias problem — why MSE breaks inner products">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 06</span><span>The twist · a hidden systematic error</span></div>
+    <h2 class="chap-title">The bias problem: perfect vectors, poisoned angles</h2>
+    <p class="lede">Small MSE does not imply honest inner products. At one bit per coordinate, TurboQuant-MSE silently multiplies every inner product by \(2/\pi \approx 0.64\). Not noise — a warp.</p>
+  </div>
+
+  <div class="prose">
+    <div class="warn"><span class="tag">Why this matters</span>
+      Attention logits and search rankings are inner products. A multiplicative bias rescales them <em>coherently</em>: rankings distort, softmax sharpens or flattens wrongly, and no amount of averaging removes the error. Unbiasedness is a separate requirement — and MSE optimality actively violates it.
+    </div>
+
+    <h3>The b = 1 case, worked exactly</h3>
+    <p>At \(b=1\) the optimal codebook collapses to \(\{\pm\sqrt{2/(\pi d)}\}\), so quantization becomes sign capture: \(Q_{\mathrm{mse}}(x) = \mathrm{sign}(\Pi x)\), with dequantization \(\tilde{x} = \sqrt{2/(\pi d)}\,\Pi^{\top}z\). Then for Gaussian rows \(s_i\) of \(\Pi\):</p>
+    <details class="derive lvl lvl-phd"><summary>Derivation · the 2/π shrinkage factor</summary><div class="body">
+      \[ \mathbb{E}\bigl[\langle y, \tilde{x}\rangle\bigr] = \frac{1}{d}\sum_{i=1}^{d}\sqrt{\tfrac{2}{\pi d}}\cdot\sqrt{\tfrac{\pi d}{2}}\;\mathbb{E}\bigl[(s_i^{\top}y)\,\mathrm{sign}(s_i^{\top}x)\bigr] = \tfrac{2}{\pi}\langle y,x\rangle, \]
+      <p>using the Gaussian sign-correlation identity \(\mathbb{E}[(s^{\top}y)\,\mathrm{sign}(s^{\top}x)] = \sqrt{2/\pi}\,\langle x,y\rangle/\|x\|\) and the norm-1 normalization of the codebook scale. Every inner product is shrunk by \(2/\pi \approx 0.637\) — about 36% too small, deterministically. The bias fades as \(b\) grows (empirically confirmed in the paper's Fig. 1–2), but at deployment-relevant low bit-widths it is severe.</p>
+    </div></details>
+
+    <div class="analogy">
+      <span class="tag">Analogy · the polite translator</span>
+      <p>An MSE-optimal reconstruction is like a translator who always reports the <em>average</em> of what was said in each phrase — great for matching the original sentence's overall shape (low squared error), terrible when you need exact quotes (inner products). It hedges toward zero precisely where precision mattered.</p>
+    </div>
+
+    <h3>What the experiments show (preview of Ch. 10)</h3>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Phenomenon</th><th>TurboQuant-MSE</th><th>TurboQuant-Prod</th></tr></thead>
+      <tbody>
+        <tr><td>Error histogram center (all b)</td><td class="bad">shifted off zero at low b</td><td class="good">centered at zero</td></tr>
+        <tr><td>Bias vs data's average inner product</td><td class="bad">grows with it</td><td class="good">none exists</td></tr>
+        <tr><td>Variance vs average inner product</td><td>roughly stable</td><td>constant</td></tr>
+        <tr><td>Best use</td><td>reconstruction / storage</td><td>attention scores / search</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="demo" id="demo-bias">
+      <div class="demo-head"><span class="dot"></span><span class="t">Watch the bias appear</span><span class="hint">histogram of signed IP error</span></div>
+      <div class="demo-body cols">
+        <div class="stage"><canvas id="biasCanvas" height="300"></canvas></div>
+        <div class="ctrl">
+          <label class="row"><span class="lab">Bit-width <span class="val" id="biasBVal">1 bit</span></span></label>
+          <div class="seg" id="biasB"><button class="on" data-b="1">1</button><button data-b="2">2</button><button data-b="3">3</button><button data-b="4">4</button></div>
+          <div class="seg"><button id="biasResample">Resample ×400</button></div>
+          <div class="readout" id="biasReadout"></div>
+        </div>
+      </div>
+    </div>
+    <p class="eq-note" style="margin-top:-0.4em">At \(b=1\) the histogram sits visibly off zero — the empirical mean estimates the \(2/\pi\) shrinkage. By \(b=3\)–\(4\) it recenters. This reproduces the paper's Fig. 1b logic at \(d=512\).</p>
+
+    <div class="note"><span class="tag">The repair plan</span>
+      Keep the MSE stage — its residual is tiny and shrinking like \(4^{-b}\). Then spend exactly one more bit per coordinate sketching that residual with an unbiased estimator. Two chapters next: the estimator (QJL), then the composition.
+    </div>
+  </div>
+</section>

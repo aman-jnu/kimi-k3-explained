@@ -1,0 +1,436 @@
+<!-- ================= CH 06 ATTENTION RESIDUALS ================= -->
+<section class="chapter" id="ch-attnres" data-title="Attention Residuals (AttnRes)">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 06</span><span>Architecture · the depth highway</span></div>
+    <h2 class="chap-title">Attention Residuals (AttnRes)</h2>
+    <p class="lede">A residual stack is a relay race: each runner receives the baton from exactly one teammate. Across 93 layers the message degrades like a game of telephone. AttnRes lets every layer read every earlier layer directly — and Block AttnRes makes that affordable at L = 93.</p>
+  </div>
+
+  <div class="prose">
+    <h3>The depth bottleneck</h3>
+    <p>In a standard residual network each layer sees exactly one thing: the output of the previous layer.</p>
+    <div class="ascii">layer_1 → layer_2 → layer_3 → … → layer_L
+           ↑          ↑          ↑
+        only h₁    only h₂    only h₃</div>
+    <p>Whatever an early layer discovered must survive every intervening re-encoding to matter at the end. Kimi K3 deepened the backbone from 61 layers (Kimi K2) to <strong>93 layers</strong> (+52%) at unchanged width \(d = 7{,}168\) — a bet that depth pays <em>only if</em> information survives the relay.</p>
+
+    <div class="analogy">
+      <span class="tag">Analogy · the memo chain</span>
+      <p><strong>Standard residual:</strong> each researcher on a 93-person team reads only the memo written by the person immediately before them, annotates it, and passes it on. By memo 80, the insight from memo 3 has been summarized, re-summarized, and paraphrased into noise — the telephone game.</p>
+      <p><strong>AttnRes:</strong> every researcher keeps <em>all</em> earlier memos on the desk. Before writing, they scan the pile and pull whichever memos are relevant to the paragraph at hand. Nothing is ever lost — relevance is chosen per step, not inherited.</p>
+    </div>
+
+    <h3>The mechanism: one learned query per layer</h3>
+    <p>AttnRes is literally attention, applied along the depth axis. Layer \(l\) issues a query, and the keys/values are the outputs of all preceding layers (index \(0\) is the token embedding):</p>
+    <div class="mathblock">
+      <div class="mtitle">Attention Residuals — depth-axis attention</div>
+      \[ q_l = w_l \;\; \text{(learned, input-independent)}, \qquad k_i = v_i = h_i, \qquad \alpha_{i,l} = \mathrm{softmax}\!\left( \frac{\langle q_l,\; \mathrm{RMSNorm}(h_i) \rangle}{\sqrt{d}} \right) \quad i = 0, \dots, l-1 \]
+      \[ h_l = \sum_{i=0}^{l-1} \alpha_{i,l}\, v_i \]
+      <p class="eq-note"><b>\(q_l = w_l\)</b> is a single learned vector per layer — a fixed question the layer always asks of its ancestors ("what should a layer at my depth reach back for?"). The mixing weights <b>\(\alpha_{i,l}\)</b> still depend on the token, because the keys \(h_i\) do. The output is the usual weighted sum of values.</p>
+    </div>
+
+    <details class="derive lvl lvl-eng"><summary>Derivation · cost, parameters, and the gradient view</summary><div class="body">
+      <p><strong>Parameter cost:</strong> one vector of length \(d\) per layer — \(93 \times 7{,}168 \approx 0.7\) M parameters, noise against 2.8 T.</p>
+      <p><strong>Compute cost:</strong> layer \(l\) scores \(l\) candidates, so the whole network does \(\sum_l l \cdot d \approx L^2 d / 2\) work per token: \(93^2 \times 7{,}168 / 2 \approx 31\) M multiply-adds. The paper calls the full \(O(L^2 d)\) form <em>affordable but memory-intensive</em> — the binding constraint is keeping all \(L\) representations resident, which is what Block AttnRes fixes below.</p>
+      <p><strong>Why this kills the telephone game:</strong> in a plain residual chain the gradient from layer \(L\) to layer 1 passes through \(L-1\) Jacobians; signal decays multiplicatively. Here \(h_l = \sum_i \alpha_{i,l} v_i\) is a <em>direct</em> weighted path — layer 1's output appears in layer 93's input in one hop, scaled by an attention weight the model chose.</p>
+    </div></details>
+
+    <h3>Why RMSNorm on the keys</h3>
+    <p>Representation magnitudes drift as depth grows — some layers output vectors far larger than others. Dot products scale with magnitude, so un-normalized keys would let the loudest layer dominate the softmax: "attention" would collapse into "always copy the largest-magnitude ancestor". RMSNorm strips magnitude away, so each candidate is judged on <em>direction</em> — the relevance of its content — not on its volume.</p>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Takeaway: every layer in Kimi K3 can reach back to <em>all</em> previous layers and pull forward whatever is still useful, using a tiny attention mechanism with one learned question per layer. Early ideas stop dying just because they are early.</p>
+    </div>
+
+    <h3>Block AttnRes — the practical version</h3>
+    <p>Storing all \(L\) layer outputs per token costs \(O(L \cdot d)\) of live memory for the entire forward pass. Kimi K3 partitions the 93 layers into \(N = 8\) blocks of roughly 12 layers and compresses each block to a single vector by summation:</p>
+    <div class="mathblock">
+      <div class="mtitle">Block AttnRes</div>
+      \[ b_n = \sum_{i \in \text{block } n} f_i(h_i), \qquad b_0 = h_{\text{embedding}}, \qquad V_i = [\,b_0,\; b_1,\; \dots,\; b_{n-1},\; b_n^{\lt i}\,] \]
+      <p class="eq-note">A layer in block \(n\) attends only over the <b>block-level representations</b>: all completed blocks \(b_0 \dots b_{n-1}\), plus the running partial sum \(b_n^{\lt i}\) of its own block. Memory drops \(O(L \cdot d) \to O(N \cdot d)\): with \(L = 93\) and \(N = 8\), about <b>12× less</b>.</p>
+    </div>
+
+    <details class="derive"><summary>Derivation · the exact read set (Appendix E)</summary><div class="body">
+      <p>For \(N\) blocks of \(S\) layers each, with \(b_0\) the token embedding, a layer at position \(i\) inside block \(n\) reads:</p>
+      \[ i = 1 \;(\text{first layer of the block}): \quad V = [b_0, b_1, \dots, b_{n-1}] \]
+      \[ i \geq 2: \quad V = [b_0, b_1, \dots, b_{n-1},\; b_n^{\lt i}] \]
+      <p>The first layer of a block has no partial sum yet, so it sees only completed blocks; every later layer additionally sees its own block's running total. Nothing inside the block is skipped — the summation is the compression, and it is exactly what makes the read set grow with \(N\), not \(L\).</p>
+    </div></details>
+
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Quantity</th><th>Full AttnRes</th><th>Block AttnRes (N = 8)</th><th>Δ</th></tr></thead>
+      <tbody>
+        <tr><td>Sources per layer (max)</td><td class="num">92</td><td class="num">9</td><td class="num">10× fewer</td></tr>
+        <tr><td>Stored vectors per token</td><td class="num">93 layer outputs</td><td class="num">9 (b₀ + 8 block sums)</td><td class="num good">~12× less memory</td></tr>
+        <tr><td>Memory scaling</td><td class="num">O(L·d)</td><td class="num">O(N·d)</td><td class="num good">depth-independent</td></tr>
+        <tr><td>Information path</td><td>every layer output</td><td>block summaries + running sum</td><td class="num">approximate</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="demo" id="demo-attnres">
+      <div class="demo-head"><span class="dot"></span><span class="t">The depth highway — who reads whom</span><span class="hint">hover or click a layer</span></div>
+      <div class="demo-body cols">
+        <div class="stage">
+          <svg id="attn-svg" viewBox="0 0 760 330" role="img" aria-label="Interactive diagram: twelve layers in three blocks; hovering a layer highlights the earlier representations it reads, in full or block mode"></svg>
+        </div>
+        <div class="ctrl">
+          <label class="row"><span class="lab">Mode</span></label>
+          <div class="seg" id="attn-mode">
+            <button id="attn-full" class="on" aria-pressed="true">Full AttnRes</button>
+            <button id="attn-block" aria-pressed="false">Block AttnRes</button>
+          </div>
+          <div class="readout" id="attn-read"></div>
+          <div class="legend">
+            <span class="k"><span class="line-sw" style="background:#2a78d6"></span>structure edges</span>
+            <span class="k"><span class="line-sw" style="background:#eda100"></span>selected layer reads</span>
+          </div>
+          <p style="font-size:12.5px;color:var(--ink-3);margin:0">12 layers, 3 blocks of 4 — a scale model of 93 layers in 8 blocks. Switch modes and watch the edge count collapse.</p>
+        </div>
+      </div>
+    </div>
+
+    <h3>Inference: online softmax merging</h3>
+    <p>The block structure is not just a memory saving — it is a <em>parallelization contract</em>. Each completed block's contribution is a partial softmax with its own local maximum and denominator, so inter-block attention results can be computed in parallel and merged afterwards with the sequential intra-block partial sums — the same online-softmax merge that flash attention uses across sequence tiles, applied along depth. At decode time K3 runs a two-phase schedule: an <strong>inter-block pass</strong> reads the cached block representations once per block (launched on a side stream, overlapped with other work), then an <strong>intra-block pass</strong> folds in the partial sum through the online-softmax merge, fused with the preceding tensor-parallel all-reduce.</p>
+
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <p>Why merging works: softmax over a concatenated key set equals a renormalized mixture of per-block softmaxes. Each block keeps \((m_b, \ell_b, \text{num}_b)\) — local max, log-sum-exp, partial numerator. The merge rescales by \(\exp(m_b - m_{\max})\) and adds. Because block representations are produced at block boundaries anyway, the inter-block partials are available early and the only serial chain left is \(N = 8\) steps deep instead of \(L = 93\).</p>
+    </div>
+
+    <div class="note"><span class="tag">Reused everywhere</span>
+      Block representations are generated once at each boundary layer, then shared by all subsequent layers, kept resident on GPU and wrapped with checkpointing in training (Ch. 19). The EAGLE-3 draft model (Ch. 16) fuses features from the 1st, 4th and final AttnRes blocks. And the dedicated AttnRes kernel is no toy: in the report's GPU-kernel case study (Ch. 24) it went from 283.6 ms to 114.4 ms — 59.7% faster.</div>
+  </div>
+</section>
+
+<!-- ================= CH 07 STABLE LATENTMOE ================= -->
+<section class="chapter" id="ch-moe" data-title="Stable LatentMoE — the expert parliament">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 07</span><span>Architecture · extreme sparsity</span></div>
+    <h2 class="chap-title">Stable LatentMoE — the expert parliament</h2>
+    <p class="lede">896 specialists on the bench, 16 called per token, 2 generalists always on retainer. That 56:1 sparsity is how 2.8 trillion parameters hide behind 104 billion active ones — and three stabilization tricks keep a parliament this extreme from tearing itself apart.</p>
+  </div>
+
+  <div class="prose">
+    <h3>Mixture of Experts from basics</h3>
+    <p>A dense FFN activates every parameter for every token. An MoE FFN keeps a <em>router</em>: score all experts for the current token, pick the top \(k\), and combine only their outputs. Knowledge scales with the number of experts; per-token compute scales with \(k\).</p>
+    <div class="mathblock">
+      <div class="mtitle">Sparse routing, in three lines</div>
+      \[ \text{scores } s = \mathrm{router}(x), \qquad \text{select } T_i = \mathrm{topk}(s, k), \qquad u = \sum_{j \in T_i} p_j \cdot \mathrm{Expert}_j(x) \]
+      <p class="eq-note">The router is a small linear layer; \(p_j\) are the (weighted) selection scores. In Kimi K3: <b>n = 896</b> routed experts, <b>k = 16</b> active per token, plus <b>2 shared experts</b> that every token sees.</p>
+    </div>
+
+    <div class="analogy">
+      <span class="tag">Analogy · the consultancy firm</span>
+      <p>The model is a firm with <strong>896 specialist consultancies</strong> — one knows medieval poetry, one knows TLS handshakes, one knows Bengali verb morphology. Each project (token) goes through dispatch (the router), which hires the <strong>16 most relevant</strong> firms and blends their reports with weights proportional to how well they matched. Two <strong>generalist</strong> firms are on permanent retainer: they see every project, full price, no routing — the shared experts that guarantee a competent baseline no matter how badly dispatch misjudges.</p>
+    </div>
+
+    <h3>Why 896 experts is HARD</h3>
+    <p>Conventional MoE designs break down at this scale for three compounding reasons:</p>
+    <ul>
+      <li><strong>Full-width experts explode compute and communication.</strong> If each expert operates on the full \(d = 7{,}168\)-dimensional token, every routed token must be shipped to and processed at full width — the expert-parallel all-to-all dominates everything.</li>
+      <li><strong>Extreme sparsity amplifies instability.</strong> At 56:1 (896 experts, 16 active), each expert's parameters receive gradient from 56× fewer token-expert pairs than a dense FFN of the same size. Noisy, sparse updates are where MoE training usually dies.</li>
+      <li><strong>Load balancing across 896 experts is extremely difficult.</strong> The router's preferences are learned, and left alone they concentrate: a few experts get swamped while hundreds starve (the full story is Ch. 09).</li>
+    </ul>
+
+    <h3>LatentMoE: separate model width from expert width</h3>
+    <p>The key enabler is a two-space design. Tokens live at \(d = 7{,}168\), but <em>routed experts never see that space</em>. A down-projection compresses the token into a latent of \(d_{\text{latent}} = 3{,}584\) (exactly 0.5×); the router and all 896 experts work there; one up-projection returns to full width:</p>
+    <div class="mathblock">
+      <div class="mtitle">The Stable LatentMoE data path</div>
+      \[ z = W_{\text{down}} \cdot x \quad (7168 \to 3584), \qquad p = \mathrm{router}(z) \;\; \text{(top-16 of 896)}, \qquad u = \sum_i p_i \cdot \mathrm{Expert}_i(z) \]
+      \[ \mathrm{Expert}_i:\; 3584 \to 3072 \to 3584, \qquad y = \mathrm{Shared}(x) + W_{\text{up}} \cdot \mathrm{RMSNorm}(u) \quad (3584 \to 7168) \]
+      <p class="eq-note">The <b>2 shared experts</b> are the only components operating at full width \(7168\), and they are always active. Everything routed is half-width.</p>
+    </div>
+
+    <div class="diagram">
+      <svg viewBox="0 0 920 300" style="max-width:920px" width="100%" role="img" aria-label="Flow diagram of the LatentMoE data path from x through down-projection, router, top-16 experts, aggregation, RMSNorm, up-projection, combined with shared experts into y">
+        <defs><marker id="moe-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#45526e"/></marker></defs>
+        <g font-family="JetBrains Mono" font-size="11">
+          <rect x="20" y="52" width="70" height="40" rx="7" fill="#16213c"/>
+          <text x="55" y="70" text-anchor="middle" fill="#ffc65c">x</text>
+          <text x="55" y="84" text-anchor="middle" fill="#cfe0ff" font-size="9.5">d = 7168</text>
+          <line x1="90" y1="72" x2="128" y2="72" stroke="#45526e" stroke-width="1.5" marker-end="url(#moe-arr)"/>
+          <rect x="132" y="48" width="120" height="48" rx="7" fill="#fff" stroke="#2a78d6" stroke-width="1.5"/>
+          <text x="192" y="68" text-anchor="middle" fill="#1c5cab">W_down</text>
+          <text x="192" y="84" text-anchor="middle" fill="#78829a" font-size="9.5">7168 → 3584</text>
+          <line x1="252" y1="72" x2="290" y2="72" stroke="#45526e" stroke-width="1.5" marker-end="url(#moe-arr)"/>
+          <rect x="294" y="48" width="140" height="48" rx="7" fill="#f5f8ff" stroke="#2a78d6" stroke-width="1.5"/>
+          <text x="364" y="68" text-anchor="middle" fill="#1c5cab">Router (latent)</text>
+          <text x="364" y="84" text-anchor="middle" fill="#78829a" font-size="9.5">top-16 of 896</text>
+          <line x1="434" y1="72" x2="472" y2="72" stroke="#45526e" stroke-width="1.5" marker-end="url(#moe-arr)"/>
+          <rect x="476" y="38" width="200" height="68" rx="7" fill="#eceafc" stroke="#4a3aa7" stroke-width="1.5"/>
+          <text x="576" y="58" text-anchor="middle" fill="#4a3aa7">896 expert FFNs</text>
+          <text x="576" y="74" text-anchor="middle" fill="#4a3aa7" font-size="9.5">3584 → 3072 → 3584</text>
+          <text x="576" y="90" text-anchor="middle" fill="#78829a" font-size="9.5">16 active · weights p_i</text>
+          <line x1="676" y1="72" x2="714" y2="72" stroke="#45526e" stroke-width="1.5" marker-end="url(#moe-arr)"/>
+          <text x="722" y="66" fill="#45526e" font-size="10.5">u = Σ p_i · Expert_i(z)</text>
+          <path d="M 850 72 L 872 72 Q 880 72 880 80 L 880 196 Q 880 204 872 204 L 700 204" fill="none" stroke="#45526e" stroke-width="1.5" marker-end="url(#moe-arr)"/>
+          <rect x="540" y="180" width="160" height="48" rx="7" fill="#fff" stroke="#2a78d6" stroke-width="1.5"/>
+          <text x="620" y="200" text-anchor="middle" fill="#1c5cab">RMSNorm(u)</text>
+          <text x="620" y="216" text-anchor="middle" fill="#78829a" font-size="9.5">stabilize routed scale</text>
+          <line x1="540" y1="204" x2="502" y2="204" stroke="#45526e" stroke-width="1.5" marker-end="url(#moe-arr)"/>
+          <rect x="368" y="180" width="130" height="48" rx="7" fill="#fff" stroke="#2a78d6" stroke-width="1.5"/>
+          <text x="433" y="200" text-anchor="middle" fill="#1c5cab">W_up</text>
+          <text x="433" y="216" text-anchor="middle" fill="#78829a" font-size="9.5">3584 → 7168</text>
+          <line x1="368" y1="204" x2="330" y2="204" stroke="#45526e" stroke-width="1.5" marker-end="url(#moe-arr)"/>
+          <circle cx="312" cy="204" r="17" fill="#fff9ec" stroke="#eda100" stroke-width="1.5"/>
+          <text x="312" y="209" text-anchor="middle" fill="#9a6700" font-size="15">+</text>
+          <rect x="60" y="180" width="190" height="48" rx="7" fill="#fff9ec" stroke="#eda100" stroke-width="1.5" stroke-dasharray="4 3"/>
+          <text x="155" y="200" text-anchor="middle" fill="#9a6700">Shared(x) · 2 experts</text>
+          <text x="155" y="216" text-anchor="middle" fill="#78829a" font-size="9.5">full width · always active</text>
+          <line x1="250" y1="204" x2="293" y2="204" stroke="#45526e" stroke-width="1.5" marker-end="url(#moe-arr)"/>
+          <line x1="312" y1="187" x2="312" y2="152" stroke="#45526e" stroke-width="1.5" marker-end="url(#moe-arr)"/>
+          <text x="312" y="142" text-anchor="middle" fill="#16213c" font-size="13">y</text>
+          <path d="M 55 92 L 55 132 Q 55 140 63 140 L 147 140 Q 155 140 155 148 L 155 178" fill="none" stroke="#eda100" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#moe-arr)"/>
+        </g>
+      </svg>
+      <div class="cap">The LatentMoE data path. Routing and expert compute happen in the 3,584-d latent space; only the shared branch and the final up-projection touch full width.</div>
+    </div>
+
+    <details class="derive lvl lvl-eng"><summary>Derivation · what the latent buys per expert</summary><div class="body">
+      <p>A SwiGLU-style expert at full width \(d = 7168\) with hidden \(2d = 14336\) carries two matrices (gate + up) and one output projection — per-expert parameters:</p>
+      \[ 2 \times 7168 \times 14336 = 205.5 \text{ M} \]
+      <p>A K3 latent expert is \(3584 \to 3072 \to 3584\):</p>
+      \[ 2 \times 3584 \times 3072 = 22.0 \text{ M} \]
+      <p>That is <strong>9.3× less per expert</strong>. Across 896 experts and 93 layers, the routed stack is roughly \(896 \times 22.0\text{M} \times 93 \approx 1.8\) T parameters — back-of-envelope arithmetic that lands right where the headline 2.8 T total (with attention, embeddings, shared experts and projections on top) says it should. Compute per routed token shrinks by the same factor as the matrices, and the expert-parallel all-to-all ships half-width activations.</p>
+    </div></details>
+
+    <h3>The three stabilization components</h3>
+    <p>LatentMoE makes 896 experts <em>feasible</em>; three additions make it <em>stable</em>:</p>
+    <div class="grid3">
+      <div class="opt-card"><header><span class="cat">Component 1 · scale control</span><h4>RMSNorm before up-projection</h4></header>
+        <div class="ob"><p style="margin:0">The original LatentMoE applies \(W_{\text{up}}\) directly to the aggregated \(u = \sum_i p_i \cdot \mathrm{Expert}_i(z)\) — a sum whose scale varies unpredictably with how many experts agreed and how large their router weights were. K3 inserts RMSNorm between aggregation and up-projection: \(y = \mathrm{Shared}(x) + W_{\text{up}} \cdot \mathrm{RMSNorm}(u)\). The routed branch enters the combination at a controlled scale, layer after layer.</p></div></div>
+      <div class="opt-card"><header><span class="cat">Component 2 · bounded activations</span><h4>SiTU-GLU</h4></header>
+        <div class="ob"><p style="margin:0">Inside every expert, the gated activation is soft-capped: both product factors are passed through \(\theta \cdot \tanh(\cdot\,/\theta)\), bounding the output at \(\pm\theta_1\theta_2 = \pm 100\) — no activation outliers, no overflow in low-precision arithmetic. Full treatment in <strong>Ch. 08</strong>.</p></div></div>
+      <div class="opt-card"><header><span class="cat">Component 3 · fair routing</span><h4>Quantile Balancing</h4></header>
+        <div class="ob"><p style="margin:0">Each expert's router bias is set to the exact quantile of router-score margins that produces the target load \(q = mk/n\) — balance in one step, no auxiliary loss, no oscillation. Full treatment in <strong>Ch. 09</strong>.</p></div></div>
+    </div>
+
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>MoE economics</th><th>Kimi K2</th><th>Kimi K3</th><th>Δ</th></tr></thead>
+      <tbody>
+        <tr><td>Routed experts</td><td class="num">2,048</td><td class="num">896</td><td class="num">−50%</td></tr>
+        <tr><td>Active experts / token</td><td class="num">384</td><td class="num">16</td><td class="num">−96%</td></tr>
+        <tr><td>Sparsity (experts : active)</td><td class="num">5.3 : 1</td><td class="num bad">56 : 1</td><td class="num">10× sparser</td></tr>
+        <tr><td>Shared experts</td><td class="num">8</td><td class="num">2</td><td class="num">−75%</td></tr>
+        <tr><td>Expert latent / hidden dim</td><td class="num">—</td><td class="num">3,584 / 3,072</td><td class="num good">new</td></tr>
+        <tr><td>Expert width vs model width</td><td class="num">full d</td><td class="num good">0.5 × d</td><td class="num good">decoupled</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Takeaway: K3 gets a bigger parliament by making each seat cheaper. Experts think in a half-width room (the 3,584-d latent), a dispatcher picks 16 of them per token, two full-width generalists keep every token covered, and a normalization barrier keeps the specialists' combined output from arriving too loud or too quiet.</p>
+    </div>
+
+    <div class="note"><span class="tag">Serving side (Ch. 22)</span>
+      The latent design pays again at inference: K3 fuses the latent down-projection with the router into a single GEMM, shards the latent weight matrices across ranks with the output all-gather fused into the GEMM epilogue, and overlaps that communication with shared-expert computation. At small batch sizes, WarpDecode streams expert weights warp-by-warp.</div>
+  </div>
+</section>
+
+<!-- ================= CH 08 SITU-GLU ================= -->
+<section class="chapter" id="ch-situ" data-title="SiTU-GLU — the controlled activation gate">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 08</span><span>Architecture · bounded activations</span></div>
+    <h2 class="chap-title">SiTU-GLU — the controlled activation gate</h2>
+    <p class="lede">SwiGLU's two product factors can grow without limit — and at 2.8 T parameters running 4-bit weights, "without limit" eventually means "overflow". SiTU-GLU soft-caps the factors at \(\theta_1 = 4\) and \(\theta_2 = 25\), guaranteeing \(|f| \leq 100\) while staying perfectly linear where it matters: near zero.</p>
+  </div>
+
+  <div class="prose">
+    <h3>Recap: GLU and SwiGLU</h3>
+    <p>A Gated Linear Unit multiplies a linear value branch by a gate that decides, per coordinate, how much of it passes:</p>
+    <div class="mathblock">
+      <div class="mtitle">The gated-activation family</div>
+      \[ \mathrm{GLU}(x) = \mathrm{Sigmoid}(W_g \cdot x) \odot (W_u \cdot x), \qquad \mathrm{Swish}(x) = x \cdot \mathrm{Sigmoid}(x), \qquad \mathrm{SwiGLU}(x) = \mathrm{Swish}(W_g \cdot x) \odot (W_u \cdot x) \]
+      <p class="eq-note"><b>\(\odot\)</b> is the elementwise product. The <b>gate branch</b> \(W_g x\) decides <em>whether</em> a feature speaks; the <b>up branch</b> \(W_u x\) decides <em>what</em> it says. SwiGLU swaps the sigmoid gate for Swish, which lets a little negative signal through and has smoother gradients — it is the standard in modern LLMs, including Kimi K2.</p>
+    </div>
+
+    <h3>The problem: unbounded products</h3>
+    <div class="warn"><span class="tag">Failure mode · activation outliers</span>
+      Both factors are unbounded. A handful of coordinates in a few layers grow enormous during training — the classic "outlier features" — and multiplying two unbounded branches makes it worse. In low-precision arithmetic this is not an aesthetic problem: K3 runs MoE expert weights in MXFP4 and activations in MXFP8 from SFT onward (Ch. 15). Microscaling formats share one exponent across a block of values, so a single huge activation crushes the precision of every value in its block — or overflows outright.</div>
+
+    <h3>The fix: smooth caps on both branches</h3>
+    <div class="mathblock">
+      <div class="mtitle">SiTU-GLU (final form; Appendix F)</div>
+      \[ \mathrm{SiTU\text{-}GLU}(x) = \big[\, \theta_1 \cdot \tanh\!\big( \mathrm{Sigmoid}(W_g \cdot x)\, / \theta_1 \big) \big] \odot \big[\, \theta_2 \cdot \tanh\!\big( W_u \cdot x\, / \theta_2 \big) \big], \qquad \theta_1 = 4 \; (\text{gate}), \;\; \theta_2 = 25 \; (\text{up}) \]
+      <p class="eq-note">Each factor is wrapped in a <b>soft-cap</b> \(\theta \cdot \tanh(y/\theta)\): the identity map for small \(y\), gentle saturation toward \(\pm\theta\) for large \(y\). The gate branch keeps its sigmoid (the \(\theta_1 = 4\) cap sits far above the sigmoid's own ceiling of 1); the up branch is capped at \(\theta_2 = 25\).</p>
+    </div>
+
+    <div class="note"><span class="tag">Fidelity note</span>
+      The report's draft prose for this section visibly corrects itself mid-derivation before settling on the formula above. We present only the final form, which Appendix F confirms: a \(\theta_1 = 4\) cap on the gate factor and a \(\theta_2 = 25\) cap on the up factor, applied as \(\theta \cdot \tanh(\cdot\,/\theta)\).</div>
+
+    <p><strong>Why \(\theta \tanh(y/\theta)\) is the right cap.</strong> Near the origin \(\tanh z \approx z\), so \(\theta \tanh(y/\theta) \approx y\) to first order — the capped branch behaves <em>identically</em> to the uncapped one in the regime training actually operates in, with matching local behavior and preserved gradients. Far from the origin, \(\tanh\) saturates and the branch flattens asymptotically toward \(\pm\theta\). No hard clip, no gradient wall — just progressively stiffer resistance.</p>
+
+    <div class="analogy">
+      <span class="tag">Analogy · the calm manager</span>
+      <p>SwiGLU is a manager who amplifies your input: bring a reasonable idea, get a reasonable plan; bring an extreme idea, get an extreme plan — at full volume. SiTU-GLU is the calm manager: ordinary input, identical response; extreme input, the response gracefully stops growing instead of exploding. The department never burns down because one coordinate shouted.</p>
+    </div>
+
+    <details class="derive lvl lvl-phd"><summary>Derivation · the formal bound (Appendix F)</summary><div class="body">
+      <p>\(|\tanh(y)| \leq 1\) for all real \(y\), so each factor is bounded by its own \(\theta\):</p>
+      \[ \big| \theta_1 \tanh(\mathrm{Sigmoid}(W_g x)/\theta_1) \big| \leq \theta_1 = 4, \qquad \big| \theta_2 \tanh(W_u x / \theta_2) \big| \leq \theta_2 = 25 \]
+      \[ \Rightarrow \quad \big| \mathrm{SiTU\text{-}GLU}(x) \big| \leq \theta_1 \cdot \theta_2 = 4 \times 25 = 100 \quad \text{for every } x \]
+      <p>This is a <strong>guaranteed</strong> worst-case bound: no input, however adversarial, pushes an activation past ±100. That certainty is what lets downstream consumers — quantization calibrators, low-precision kernels — assume a hard ceiling.</p>
+    </div></details>
+
+    <div class="lvl lvl-phd"><span class="lvl-tag">Level · researcher</span>
+      <p>The practical bound is much tighter than 100. The gate argument satisfies \(\mathrm{Sigmoid}(\cdot) \in (0,1)\), so the gate factor is at most \(\theta_1 \tanh(1/\theta_1) = 4 \tanh(0.25) \approx 0.98\) — it never even reaches 1. Multiplying against the up-factor ceiling of 25 gives a realistic worst case of roughly <strong>±24.5</strong>, attained only when both branches saturate simultaneously on huge inputs. The headline \(|\mathrm{SiTU\text{-}GLU}| \leq 100\) is the loose product-of-bounds guarantee; actual activations live more than two orders of magnitude below it.</p>
+    </div>
+
+    <h3>The response curves, compared</h3>
+    <ul>
+      <li><strong>SwiGLU</strong> (with \(W_g = W_u = 1\)): grows like \(x^2 \cdot \mathrm{Sigmoid}(x)\) for large positive \(x\) — quadratic, unbounded, already at ~36 by \(x = 6\).</li>
+      <li><strong>SiTU-GLU</strong>: tracks it closely near the origin, then bends. By \(x = 6\) the up branch reads \(25 \tanh(0.24) \approx 5.9\) and the whole product sits under 6 — about 6% of its guaranteed ceiling, while SwiGLU is still accelerating quadratically.</li>
+    </ul>
+
+    <div class="demo" id="demo-situ">
+      <div class="demo-head"><span class="dot"></span><span class="t">Bounded vs unbounded activations</span><span class="hint">move mouse to probe</span></div>
+      <div class="demo-body cols">
+        <div class="stage">
+          <canvas id="situ-canvas" aria-label="Response curves of SwiGLU and SiTU-GLU over x from -6 to 6, with the plus-minus-100 bound shown in the zoomed-out view"></canvas>
+        </div>
+        <div class="ctrl">
+          <label class="row"><span class="lab">View</span></label>
+          <div class="seg" id="situ-view">
+            <button id="situ-detail" class="on" aria-pressed="true">near-origin ±40</button>
+            <button id="situ-bound" aria-pressed="false">bound ±110</button>
+          </div>
+          <div class="legend">
+            <span class="k"><span class="line-sw" style="background:#e34948"></span>SwiGLU = Swish(x)·x</span>
+            <span class="k"><span class="line-sw" style="background:#2a78d6"></span>SiTU-GLU (θ₁ = 4, θ₂ = 25)</span>
+          </div>
+          <div class="readout" id="situ-read"></div>
+          <p style="font-size:12.5px;color:var(--ink-3);margin:0">Zoom out to the bound view: the dashed ±100 ceiling is mathematically safe — SiTU-GLU flattens near ±24 while SwiGLU keeps accelerating.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Property</th><th>SwiGLU</th><th>SiTU-GLU</th></tr></thead>
+      <tbody>
+        <tr><td>Gate factor</td><td>Swish(W_g·x) — unbounded</td><td>θ₁·tanh(Sigmoid(W_g·x)/θ₁) — ≤ 4</td></tr>
+        <tr><td>Up factor</td><td>W_u·x — unbounded</td><td>θ₂·tanh(W_u·x/θ₂) — ≤ 25</td></tr>
+        <tr><td>Output bound</td><td class="num bad">none</td><td class="num good">|f| ≤ θ₁θ₂ = 100 (practical ≈ ±24.5)</td></tr>
+        <tr><td>Near-origin behavior</td><td>baseline</td><td class="num good">matches (scaled tanh ≈ identity)</td></tr>
+        <tr><td>Far from origin</td><td>quadratic growth</td><td class="num good">asymptotic saturation</td></tr>
+        <tr><td>Low-precision friendliness</td><td class="num bad">outlier risk for MXFP8/MXFP4</td><td class="num good">bounded → stable shared exponents</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Takeaway: the activation you know, plus a speed limiter. Small signals pass through unchanged; huge signals get smoothly squeezed toward a fixed ceiling (±100 guaranteed, about ±24 in practice). Nothing overflows, quantization stays honest, and training is unaffected because the region the model actually uses is untouched.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================= CH 09 QUANTILE BALANCING ================= -->
+<section class="chapter" id="ch-qb" data-title="Quantile Balancing — the fair task distributor">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 09</span><span>Training · load balancing</span></div>
+    <h2 class="chap-title">Quantile Balancing — the fair task distributor</h2>
+    <p class="lede">A router left alone plays favorites: a few experts drown, hundreds starve, and an 896-way system runs at the speed of its busiest expert. Quantile Balancing sets each expert's bias to the exact quantile of router-score margins that produces the target load — one step, exact hit, no auxiliary loss, no oscillation.</p>
+  </div>
+
+  <div class="prose">
+    <h3>The problem: overloaded, starving, dying</h3>
+    <p>The router learns its preferences early, then reinforces them: experts useful for common patterns get picked more, train more, and become better at getting picked. Three failure classes emerge:</p>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Expert class</th><th>Symptom</th><th>Systemic cost</th></tr></thead>
+      <tbody>
+        <tr><td><span class="chip high">Overloaded</span></td><td>a few experts take a wildly disproportionate share of tokens</td><td>degraded throughput — in expert parallelism the slowest rank sets the pace for everyone</td></tr>
+        <tr><td><span class="chip med">Starving</span></td><td>most experts run far below capacity</td><td>memory fragmentation from dynamically varying per-rank shapes</td></tr>
+        <tr><td><span class="chip high">Dying</span></td><td>experts never selected → never receive gradient → never improve</td><td>dead capacity: paid-for parameters contributing nothing</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Approach 1 — the auxiliary loss</h3>
+    <p>Add an imbalance penalty to the training loss so the model is rewarded for spreading tokens evenly. It works — but the penalty competes with the language-modeling objective. Every nudge toward balance is a nudge away from whatever routing the task actually wanted: <strong>it taxes model quality</strong>.</p>
+
+    <h3>Approach 2 — auxiliary-loss-free bias (DeepSeek-V3)</h3>
+    <p>Keep the loss clean; instead add a per-expert bias \(b_j\) that affects <em>selection only</em>, never the gradient weights:</p>
+    <div class="mathblock">
+      <div class="mtitle">Biased selection, unbiased gradients</div>
+      \[ T_i = \mathrm{argtopk}(s_i + b), \qquad p_{i,j} = s_{i,j} \Big/ \sum_r s_{i,r}, \qquad b_j(t+1) = b_j(t) + \eta \cdot \mathrm{sign}\big( \mathrm{target\_load} - \mathrm{actual\_load}_j \big) \]
+      <p class="eq-note">Selection uses biased scores \(s_i + b\); the weights used in the forward combine and backward pass stay the raw normalized scores \(p_{i,j}\) — the bias steers <b>who gets picked</b> without distorting <b>how much they count</b>. The bias itself updates by a moving average of sign errors.</p>
+    </div>
+    <div class="warn"><span class="tag">Why this struggles at n = 896</span>
+      A sign-based moving average must choose \(\eta\) blind: small \(\eta\) adapts slowly — a starving expert waits thousands of steps for its bias to climb — while large \(\eta\) makes loads oscillate as each batch's noise flips every sign. At 896 experts this trade-off, <strong>slow adaptation vs load oscillation</strong>, bites hardest exactly where balance matters most.</div>
+
+    <h3>The K3 solution: Quantile Balancing</h3>
+    <p>Instead of nudging biases by sign errors, <strong>solve for the bias directly</strong>. For token \(i\), let \(\mathrm{cutoff}_i(t)\) be the \((k+1)\)-th largest biased score — the bar just below the selection line. Then:</p>
+    <div class="mathblock">
+      <div class="mtitle">Quantile Balancing update (Appendix D)</div>
+      \[ \mathrm{margin}_{i,j} = s_{i,j} + b_j(t) - \mathrm{cutoff}_i(t) \qquad \text{(how far expert } j \text{ sits below token } i \text{'s selection line)} \]
+      \[ b_j(t+1) = -\,\mathrm{Quantile}_{1-k/n}\big( \mathrm{margin}_{:,j} \big), \qquad b(t+1) \leftarrow b(t+1) - \mathrm{mean}\big( b(t+1) \big) \]
+      <p class="eq-note">Each expert's new bias is minus the \((1-k/n)\)-quantile of its margins across the batch's \(m\) tokens. The final step re-centers the biases so their mean stays zero — biases are a relative handicap system, not absolute scores.</p>
+    </div>
+
+    <details class="derive lvl lvl-phd"><summary>Derivation · why QB hits the target exactly</summary><div class="body">
+      <p>Under bias \(b_j\), expert \(j\) wins token \(i\) exactly when its biased score clears the cutoff:</p>
+      \[ \mathrm{count}_j(b_j) = \sum_{i=1}^{m} \mathbb{1}\left[ s_{i,j} + b_j > \mathrm{cutoff}_i(t) \right] = \sum_{i=1}^{m} \mathbb{1}\left[ \mathrm{margin}_{i,j} > -b_j \right] \]
+      <p>As a function of the threshold \(-b_j\), this count is <strong>monotonically non-increasing</strong>: raise the threshold and tokens only drop out, never join. So \(b_j \mapsto \mathrm{count}_j\) is an invertible step function.</p>
+      <p>Set the target \(q = m \cdot k / n\) (perfect balance). Requiring \(\mathrm{count}_j = q\) means exactly \(q\) margins exceed \(-b_j\), which places \(-b_j\) between the \(q\)-th and \((q+1)\)-th largest margins — <strong>\(-b_j\) is precisely the \((q+1)\)-th largest margin</strong>. And since \(q/m = k/n\), that position is exactly the \((1-k/n)\)-quantile of the margin distribution. That is the update rule — no learning rate, no sign heuristic.</p>
+      <p>Consequences: the correction is <strong>exact in one step</strong> (up to ties), it is the statistically optimal estimator of the required shift, and there is no oscillation because there is no feedback loop left to overshoot — each update reads the batch's whole margin distribution and lands on target.</p>
+    </div></details>
+
+    <h3>A worked mini-example</h3>
+    <p>Take \(m = 8\) tokens, \(n = 4\) experts, \(k = 1\) expert per token. Target load \(q = m \cdot k / n = 8 \times 1 / 4 = 2\) tokens per expert. Left alone the router produces a landslide; one QB update redistributes to exactly \((2, 2, 2, 2)\):</p>
+    <div class="diagram">
+      <svg viewBox="0 0 620 210" style="max-width:620px" width="100%" role="img" aria-label="Bar chart: expert loads before QB are 4, 3, 1, 0 against target 2; after one QB update all four experts sit exactly at 2">
+        <g font-family="JetBrains Mono" font-size="11">
+          <line x1="40" y1="150" x2="290" y2="150" stroke="#c3c2b7" stroke-width="1"/>
+          <line x1="330" y1="150" x2="580" y2="150" stroke="#c3c2b7" stroke-width="1"/>
+          <line x1="40" y1="110" x2="580" y2="110" stroke="#9a6700" stroke-width="1.2" stroke-dasharray="5 4"/>
+          <text x="585" y="114" fill="#9a6700" font-size="10">target q = 2</text>
+          <rect x="60" y="70" width="42" height="80" rx="3" fill="#e34948"/><text x="81" y="62" text-anchor="middle" fill="#45526e">4</text>
+          <rect x="120" y="90" width="42" height="60" rx="3" fill="#e34948"/><text x="141" y="82" text-anchor="middle" fill="#45526e">3</text>
+          <rect x="180" y="130" width="42" height="20" rx="3" fill="#2a78d6"/><text x="201" y="122" text-anchor="middle" fill="#45526e">1</text>
+          <rect x="240" y="148" width="42" height="2" rx="1" fill="#2a78d6"/><text x="261" y="140" text-anchor="middle" fill="#d03b3b">0</text>
+          <text x="81" y="168" text-anchor="middle" fill="#898781" font-size="10">E1</text><text x="141" y="168" text-anchor="middle" fill="#898781" font-size="10">E2</text><text x="201" y="168" text-anchor="middle" fill="#898781" font-size="10">E3</text><text x="261" y="168" text-anchor="middle" fill="#898781" font-size="10">E4</text>
+          <text x="165" y="192" text-anchor="middle" fill="#16213c">before QB · (4, 3, 1, 0)</text>
+          <rect x="350" y="110" width="42" height="40" rx="3" fill="#2a78d6"/><text x="371" y="102" text-anchor="middle" fill="#45526e">2</text>
+          <rect x="410" y="110" width="42" height="40" rx="3" fill="#2a78d6"/><text x="431" y="102" text-anchor="middle" fill="#45526e">2</text>
+          <rect x="470" y="110" width="42" height="40" rx="3" fill="#2a78d6"/><text x="491" y="102" text-anchor="middle" fill="#45526e">2</text>
+          <rect x="530" y="110" width="42" height="40" rx="3" fill="#2a78d6"/><text x="551" y="102" text-anchor="middle" fill="#45526e">2</text>
+          <text x="371" y="168" text-anchor="middle" fill="#898781" font-size="10">E1</text><text x="431" y="168" text-anchor="middle" fill="#898781" font-size="10">E2</text><text x="491" y="168" text-anchor="middle" fill="#898781" font-size="10">E3</text><text x="551" y="168" text-anchor="middle" fill="#898781" font-size="10">E4</text>
+          <text x="455" y="192" text-anchor="middle" fill="#16213c">after one QB update · (2, 2, 2, 2)</text>
+        </g>
+      </svg>
+      <div class="cap">m = 8 tokens, n = 4 experts, k = 1 → q = 2. One update, exact balance: E4 goes from dead to on-target.</div>
+    </div>
+
+    <h3>At scale: histogram estimation</h3>
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <p>The exact quantile spans <strong>millions of margins spread across thousands of GPUs</strong> — sorting them centrally is infeasible. The practical implementation: each rank bins its local margins into a histogram (a few hundred bins per expert), an all-reduce sums the bin counts across ranks, and the quantile is read off the pooled histogram. Communication is only those few hundred bins per expert — negligible next to the activations being routed anyway. The estimate is <strong>exact up to the bin width</strong>, which is far finer than batch-to-batch noise.</p>
+    </div>
+
+    <div class="demo" id="demo-router">
+      <div class="demo-head"><span class="dot"></span><span class="t">Balance the experts</span><span class="hint">drag sliders · switch mode · hover bars</span></div>
+      <div class="demo-body cols">
+        <div class="stage">
+          <svg id="router-svg" viewBox="0 0 720 300" role="img" aria-label="Interactive bar chart of tokens routed to each of 16 experts under three balancing strategies, with a dashed target-load line"></svg>
+        </div>
+        <div class="ctrl">
+          <label class="row"><span class="lab">Tokens per batch m <span class="val" id="router-m-val">256</span></span><input type="range" id="router-m" min="64" max="1024" step="64" value="256"></label>
+          <label class="row"><span class="lab">Router hotness <span class="val" id="router-hot-val">0.60</span></span><input type="range" id="router-hot" min="0" max="1" step="0.05" value="0.6"></label>
+          <label class="row"><span class="lab">Balancing mode</span></label>
+          <div class="seg" id="router-mode">
+            <button id="router-mode-unb" class="on" aria-pressed="true">Unbalanced</button>
+            <button id="router-mode-ema" aria-pressed="false">Bias EMA</button>
+            <button id="router-mode-qb" aria-pressed="false">Quantile Bal.</button>
+          </div>
+          <div class="readout" id="router-read"></div>
+          <div class="legend">
+            <span class="k"><span class="swatch" style="background:#2a78d6"></span>at/below target</span>
+            <span class="k"><span class="swatch" style="background:#e34948"></span>overloaded</span>
+          </div>
+          <p style="font-size:12.5px;color:var(--ink-3);margin:0">k = 2 of n = 16 experts per token, 50 simulated updates. Identical batches for every mode — only the bias rule differs. Hotness skews natural expert popularity.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Takeaway: instead of scolding the router with a penalty, or nudging it with trial-and-error, K3 <em>computes the answer</em>. Each expert's handicap is set to the exact statistical threshold that would give it its fair share of the current batch. Balance arrives in one move and stays there.</p>
+    </div>
+
+    <div class="note"><span class="tag">Why the rest of the machine loves this</span>
+      Quantile Balancing is the load balancer of record in K3's training recipe. Perfectly balanced expert loads are also the precondition for MoonEP (Ch. 18), which guarantees every expert-parallel rank processes exactly S·K tokens — statically known shapes, no host synchronization, no redundant buffering. Fairness at the router compounds into predictability all the way down the stack.</div>
+  </div>
+</section>

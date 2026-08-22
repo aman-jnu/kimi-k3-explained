@@ -1,0 +1,412 @@
+<!-- ================= CH 03 KDA ================= -->
+<section class="chapter" id="ch-kda" data-title="Kimi Delta Attention (KDA)">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 03</span><span>Architecture · the efficient memory</span></div>
+    <h2 class="chap-title">Kimi Delta Attention: memory that stops growing</h2>
+    <p class="lede">Softmax attention remembers everything, forever, at quadratic cost. KDA replaces the ever-growing KV cache with a fixed-size matrix that is faded, corrected, written, and read — one line of recurrence that turns a transformer layer into a learned recorder.</p>
+  </div>
+
+  <div class="prose">
+    <h3>The wall every long-context model hits</h3>
+    <p>Generating token \(t\) with softmax attention means scoring it against <em>every</em> earlier token: \(\sim n^2/2\) dot products per layer — <strong>O(n²) compute</strong> — plus a <strong>KV cache</strong> holding keys and values for every past token, head, and layer: memory growing as \(O(n \times d)\) that never shrinks. The paper is blunt about the bill: at a 1M-token context this cache alone reaches <strong>hundreds of GB per request</strong>. Everything else in this chapter attacks that one curve.</p>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Why a cache at all? When the model writes token 500,001 it cannot afford to re-read tokens 1–500,000 from scratch, so it keeps a transcript of keys and values. The transcript <em>is</em> the memory wall: faithful, exact, and priced by the page.</p>
+    </div>
+
+    <div class="analogy">
+      <span class="tag">Analogy · the professor's notebook</span>
+      <p><strong>Standard attention</strong> is a professor who keeps every single note ever written, piling up papers endlessly — the more lectures (tokens), the more paper they need.</p>
+      <p><strong>KDA</strong> is a professor who summarizes each lecture into one fixed-size notebook page. Old notes are incorporated into the summary, then discarded; the notebook is always the same size, whether lecture ten or lecture ten million just ended.</p>
+    </div>
+
+    <div class="demo" id="demo-memory">
+      <div class="demo-head"><span class="dot"></span><span class="t">The memory wall: KV cache vs fixed state</span><span class="hint">drag slider · hover chart</span></div>
+      <div class="demo-body cols">
+        <div class="stage">
+          <canvas id="memCanvas" aria-label="Log-log chart of total attention cache bytes versus context length for three designs"></canvas>
+          <div class="legend" style="margin-top:8px">
+            <span class="k"><span class="swatch" style="background:#2a78d6"></span>full attention × 70 layers</span>
+            <span class="k"><span class="swatch" style="background:#1baf7a"></span>MLA everywhere × 70</span>
+            <span class="k"><span class="swatch" style="background:#eda100"></span>K3 hybrid: 70 KDA + 23 MLA</span>
+          </div>
+          <p class="eq-note" style="margin:6px 0 0;font-size:13px">Illustrative dimensions (96 heads × 128 d_head, d_latent = 1,536, BF16 = 2 bytes); the qualitative crossover is the point, not the exact GB.</p>
+        </div>
+        <div class="ctrl">
+          <label class="row"><span class="lab">Context length <span class="val" id="memCtxVal">100,000 tokens</span></span><input type="range" id="memCtx" min="0" max="600" step="1" value="423" aria-label="Context length in tokens, logarithmic scale"></label>
+          <div class="seg"><button id="memReset" type="button">Reset</button></div>
+          <div class="readout" id="memReadout" style="white-space:pre">loading…</div>
+        </div>
+      </div>
+    </div>
+
+    <h3>The recurrent state</h3>
+    <p>KDA keeps, per head, a matrix state \(S_t\) of shape \(d_k \times d_v\). No matter how long the sequence gets, the state stays exactly this size — that is the entire trick:</p>
+    <div class="mathblock">
+      <div class="mtitle">The KDA recurrence — one line of algebra is the whole layer</div>
+      \[ S_t \;=\; \bigl(I - \alpha_t\, k_t k_t^{\top}\bigr)\,\mathrm{diag}(\beta_t)\; S_{t-1} \;+\; \alpha_t\, k_t\, v_t^{\top} \qquad \text{with read:}\quad \tilde{o}_t \;=\; S_t\, q_t \]
+      <p class="eq-note"><b>\(S_t \in \mathbb{R}^{d_k \times d_v}\)</b> is the recurrent state at position \(t\) — the notebook page. <b>\(\alpha_t \in (0,1)\)</b> is the delta-rule write strength: how strongly this token overwrites. <b>\(\beta_t \in (0,1)^{d_k}\)</b> is the channel-wise retention factor: how much of each key-channel survives. <b>\(I\)</b> is the identity matrix, and \(k_t, v_t, q_t\) are per-head projections of the token \(x_t\). Reading is one matrix-vector product: the query reads from a state that already contains compressed information from <em>all</em> previous tokens.</p>
+    </div>
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Read the recurrence as three verbs. <strong>Fade</strong> what is old (\(\mathrm{diag}(\beta_t)\)), <strong>wipe</strong> whatever conflicts with what you are about to write (\(I - \alpha_t k_t k_t^{\top}\)), <strong>stamp</strong> the new note onto the page (\(\alpha_t k_t v_t^{\top}\)). To answer a question, point the query \(q_t\) at the page: \(\tilde{o}_t = S_t q_t\).</p>
+    </div>
+
+    <h3>Anatomy of one step</h3>
+    <p><strong>1 · The write term \(\alpha_t\, k_t v_t^{\top}\).</strong> An outer product is a rank-1 matrix: row \(i\), column \(j\) holds \(k_t[i]\,v_t[j]\). It is the <em>memory pattern</em> being stamped onto the page — "everything that co-occurred between this key and this value" — with \(\alpha_t\) setting the loudness. One stamp, and any future query aligned with \(k_t\) will retrieve \(v_t\).</p>
+    <p><strong>2 · The forget gate \(\mathrm{diag}(\beta_t)\).</strong> Each key-channel of the state is scaled independently: \(\mathrm{channel}_i \leftarrow \mathrm{channel}_i \times \beta_t[i]\). A factor near 1 says "remember this channel well"; near 0 says "forget it". Forgetting becomes a learned, per-channel, per-token decision.</p>
+    <p><strong>3 · The retention matrix \((I - \alpha_t\, k_t k_t^{\top})\).</strong> Before writing, the model <em>removes</em> the component of the old state that lies along the new key. This is what stops stale, conflicting associations from polluting the summary.</p>
+
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <p>The geometry: \(k_t k_t^{\top} S_{t-1}\) is rank-one, so the subtraction touches <em>only</em> the slice of the state visible from key direction \(k_t\) and leaves all orthogonal content untouched — a surgical edit, not a global rewrite. Plain accumulating memories (linear attention without the delta term) can only add; conflicting writes smear into interference. The delta rule is the minimal fix: subtract the conflict, then add the correction.</p>
+    </div>
+
+    <details class="derive lvl lvl-phd"><summary>Derivation · why subtract before writing — the projection algebra</summary><div class="body">
+      <p>Expand what a read at step \(t\) actually computes, using the paper's decomposition of the retention step:</p>
+      \[ \bigl(I-\alpha_t k_t k_t^{\top}\bigr)\,S_{t-1} \;=\; S_{t-1} \;-\; \alpha_t\, k_t\bigl(k_t^{\top} S_{t-1}\bigr) \]
+      <p>Here \(k_t^{\top} S_{t-1}\) is the <em>old state projected onto the new key</em> — a \(d_v\)-vector summarizing everything the page currently associates with direction \(k_t\) — and \(k_t(k_t^{\top} S_{t-1})\) is that content mapped back into the state so it can be subtracted. Along the key direction the old content is attenuated by \((1-\alpha_t\lVert k_t\rVert^2)\); with \(\alpha_t\) near the write strength, the association previously stored at \(k_t\) is erased just before the fresh pattern \(\alpha_t k_t v_t^{\top}\) occupies the same direction. The read becomes:</p>
+      \[ \tilde{o}_t \;=\; \underbrace{\bigl(I-\alpha_t k_t k_t^{\top}\bigr)\,\mathrm{diag}(\beta_t)\,S_{t-1}\,q_t}_{\text{faded, de-conflicted summary}} \;+\; \underbrace{\alpha_t\,(v_t^{\top} q_t)\; k_t}_{\text{this token's fresh write}} \]
+      <p>So the output mixes a cleaned version of history with the present token, gated by the key-query match \(v_t^{\top} q_t\) routed through \(k_t\). This "remove, then write" is exactly what prevents pollution by conflicting information.</p>
+    </div></details>
+
+    <div class="demo" id="demo-kda">
+      <div class="demo-head"><span class="dot"></span><span class="t">Play with the delta rule</span><span class="hint">step · drag α, β · hover cells</span></div>
+      <div class="demo-body cols">
+        <div class="stage">
+          <canvas id="kdaCanvas" aria-label="Toy 24 by 24 recurrent state heatmap with amber write row and blue read row"></canvas>
+          <div class="legend" style="margin-top:8px">
+            <span class="k"><span class="swatch" style="background:#eda100"></span>amber = write / decay (key row)</span>
+            <span class="k"><span class="swatch" style="background:#2a78d6"></span>blue = read (query row + readout bars)</span>
+          </div>
+        </div>
+        <div class="ctrl">
+          <label class="row"><span class="lab">Write strength α <span class="val" id="kdaAlphaVal">0.90</span></span><input type="range" id="kdaAlpha" min="0" max="1" step="0.01" value="0.9"></label>
+          <label class="row"><span class="lab">Per-row decay β <span class="val" id="kdaBetaVal">0.95</span></span><input type="range" id="kdaBeta" min="0.5" max="1" step="0.01" value="0.95"></label>
+          <div class="seg">
+            <button id="kdaStep" type="button">Step</button>
+            <button id="kdaAuto" type="button">Auto</button>
+            <button id="kdaReset" type="button">Reset</button>
+          </div>
+          <div class="readout" id="kdaReadout">step 0 · press Step</div>
+        </div>
+      </div>
+    </div>
+
+    <h3>Unrolling: every write, faded by everything after it</h3>
+    <p>Define the per-step transition \(M_t := I - \alpha_t\, k_t k_t^{\top}\,\mathrm{diag}(\beta_t)\), so the recurrence is simply \(S_t = M_t S_{t-1} + \alpha_t k_t v_t^{\top}\). Unrolling from \(S_0 = 0\):</p>
+    <div class="mathblock">
+      <div class="mtitle">Closed form of the state (appendix A)</div>
+      \[ S_t \;=\; M_t\, M_{t-1} \cdots M_1\, S_0 \;+\; \sum_{r=1}^{t} \bigl(M_t \cdots M_{r+1}\bigr)\,\alpha_r\, k_r v_r^{\top} \]
+      <p class="eq-note">Token \(r\)'s outer-product stamp reaches the present only through the product of <em>all later</em> transitions \(M_t \cdots M_{r+1}\) — a learned, input-dependent time-warp that fades and rotates old writes. Reading \(\tilde{o}_t = S_t q_t\) is then a weighted sum over the whole history, with weights set by key-match times survival. No \(n\)-sized anything is stored: the products have collapsed into one \(d_k \times d_v\) page.</p>
+    </div>
+
+    <h3>Parallel inside a chunk, recurrent across chunks</h3>
+    <p>GPUs love wide matrix multiplies and hate long for-loops, and the raw recurrence is \(n\) serial steps. KDA's training form splits the sequence into chunks of size \(C\): tokens inside a chunk are processed <strong>in parallel</strong> as dense matmuls, while only the \(n/C\) chunk-to-chunk handoffs remain sequential.</p>
+
+    <div class="diagram">
+      <svg id="kdaChunksSvg" viewBox="0 0 900 200" width="100%" style="max-width:880px" role="img" aria-label="Chunks processed sequentially while tokens inside each chunk run in parallel">
+        <defs><marker id="arrK3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#9a6700"/></marker></defs>
+        <g font-family="JetBrains Mono, Consolas, monospace">
+          <rect x="40" y="42" width="220" height="92" rx="10" fill="#f5f8ff" stroke="#2a78d6" stroke-width="1.5"/>
+          <rect x="340" y="42" width="220" height="92" rx="10" fill="#f5f8ff" stroke="#2a78d6" stroke-width="1.5"/>
+          <rect x="640" y="42" width="220" height="92" rx="10" fill="#f5f8ff" stroke="#2a78d6" stroke-width="1.5"/>
+          <text x="150" y="62" text-anchor="middle" font-size="11" letter-spacing="2" fill="#1c5cab">CHUNK 1 · C TOKENS</text>
+          <text x="450" y="62" text-anchor="middle" font-size="11" letter-spacing="2" fill="#1c5cab">CHUNK 2 · C TOKENS</text>
+          <text x="750" y="62" text-anchor="middle" font-size="11" letter-spacing="2" fill="#1c5cab">CHUNK 3 · C TOKENS</text>
+          <g fill="#ffffff" stroke="#2a78d6">
+            <rect x="56" y="76" width="44" height="40"/><rect x="106" y="76" width="44" height="40"/><rect x="156" y="76" width="44" height="40"/><rect x="206" y="76" width="38" height="40"/>
+            <rect x="356" y="76" width="44" height="40"/><rect x="406" y="76" width="44" height="40"/><rect x="456" y="76" width="44" height="40"/><rect x="506" y="76" width="38" height="40"/>
+            <rect x="656" y="76" width="44" height="40"/><rect x="706" y="76" width="44" height="40"/><rect x="756" y="76" width="44" height="40"/><rect x="806" y="76" width="38" height="40"/>
+          </g>
+          <line x1="262" y1="88" x2="334" y2="88" stroke="#9a6700" stroke-width="1.6" marker-end="url(#arrK3)"/>
+          <line x1="562" y1="88" x2="634" y2="88" stroke="#9a6700" stroke-width="1.6" marker-end="url(#arrK3)"/>
+          <text x="298" y="80" text-anchor="middle" font-size="10" fill="#9a6700">state S</text>
+          <text x="600" y="80" text-anchor="middle" font-size="10" fill="#9a6700">state S</text>
+          <text x="450" y="158" text-anchor="middle" font-size="11" fill="#45526e">inside a chunk: all C tokens at once (dense tensor-core matmuls)</text>
+          <text x="450" y="178" text-anchor="middle" font-size="11" fill="#9a6700">across chunks: sequential recurrence — n/C steps instead of n</text>
+        </g>
+      </svg>
+      <div class="cap">The chunkwise contract: parallel within, sequential across.</div>
+    </div>
+
+    <div class="mathblock">
+      <div class="mtitle">Chunkwise parallel form — chunk \(t\), size \(C\)</div>
+      \[ A[t] \;=\; \mathrm{Tril}\!\bigl(Q[t]\,\Lambda[t]\bigr)\,\bigl(K[t]\,\Lambda[t]^{-1}\bigr)^{\top} \qquad\qquad O[t] \;=\; \underbrace{\bigl(\Lambda[t]\,Q[t]\bigr)\,S[t]}_{\text{inter-chunk}} \;+\; \underbrace{A[t]\,V[t]}_{\text{intra-chunk}} \]
+      <p class="eq-note"><b>\(\Lambda[t]\)</b> is the cumulative decay within the chunk; <b>\(\mathrm{Tril}\)</b> keeps the lower-triangular part — the causal mask; <b>\(S[t]\)</b> is the state entering chunk \(t\); and <b>\(V[t] = U[t] - W[t]\,S[t]\)</b> is the UT-transform pseudo-value: the correction that folds the incoming state's influence inside the chunk into an ordinary value matrix, so both terms stay dense matmuls.</p>
+    </div>
+
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <p>The inter-chunk term reads the carried state with decayed queries; the intra-chunk term is token-to-token mixing masked by \(\mathrm{Tril}\). The serial path shrinks from \(n\) steps to \(n/C\) steps, and each remaining step is GEMM-shaped. That residual serialization still idles SMs, which is why K3 ships FlashKDA — a CUTLASS kernel that overlaps intra-chunk computation with cross-chunk state propagation (infrastructure chapters).</p>
+    </div>
+
+    <details class="derive lvl lvl-phd"><summary>Derivation · where Λ, Tril and the pseudo-value come from (appendix B)</summary><div class="body">
+      <p>Cumulative within-chunk decay is defined entrywise:</p>
+      \[ \Lambda[t]_{i,j} \;=\; \prod_{r=j}^{i} \beta_r \quad (i \geq j), \qquad 0 \;\text{ otherwise} \]
+      <p>Group the unrolled closed form by chunks: contributions from earlier chunks collapse into the state \(S[t]\), read out through \((\Lambda[t]Q[t])\,S[t]\) because query \(i\) must be faded by every gate between itself and the chunk boundary. Within the chunk, write \(r\) reaches read \(i\) faded by \(\prod_{s=r+1}^{i}\beta_s\); stacking those products gives exactly \(\mathrm{Tril}(Q[t]\Lambda[t])(K[t]\Lambda[t]^{-1})^{\top}\) — dividing the key block by \(\Lambda\) cancels the decay that would otherwise be applied twice on the \(i \geq r\) path. Finally \(V[t] = U[t] - W[t]\,S[t]\) absorbs the \(-W[t]S[t]\) correction (what the entering state would have contributed to in-chunk positions) into a pseudo-value, making \(O[t] = (\Lambda Q)S + A\,V\) exact rather than approximate.</p>
+    </div></details>
+
+    <h3>The K3 innovation: a decay with a floor</h3>
+    <p>The chunkwise form divides by cumulative decay \(\Lambda\). In Kimi Linear, the predecessor design mapped the pre-activation \(z\) to log-decay via \(g = -e^{A}\,\mathrm{Softplus}(z)\) — <strong>unbounded below</strong>. When many aggressive gates compound over a tile, \(\Lambda\) collapses toward zero and its reciprocal explodes past what BF16 can represent.</p>
+    <div class="warn"><span class="tag">Numerics warning</span>
+      BF16 spans roughly ±3.4×10³⁸. If a 16-token tile's cumulative decay underflows toward \(e^{-100}\) or beyond, the reciprocal \(1/\Lambda\) needed by \(\Lambda^{-1}\) in \(A[t]\) overflows — wrong values, or a slow fallback path.
+    </div>
+    <p>Kimi K3 replaces the mapping with a scaled sigmoid — a log-decay that can never dive past a fixed floor:</p>
+    <div class="mathblock">
+      <div class="mtitle">Lower-bounded decay mapping (the key change)</div>
+      \[ g \;=\; g_{\min}\,\mathrm{Sigmoid}\!\bigl(e^{A}\,z\bigr), \qquad g_{\min} = -5 \;\;\text{(fixed)}, \qquad \beta = e^{\,g} \in \bigl(e^{-5},\,1\bigr) \approx (0.0067,\;1) \]
+      <p class="eq-note"><b>\(z\)</b> is the per-channel pre-activation and <b>\(e^{A}\)</b> a learned per-head log-scale (appendix C). Sigmoid squashes the log-decay into \((g_{\min},\,0)\): every token forgets <em>some</em>, but no token can forget <em>everything</em>.</p>
+    </div>
+    <p>The arithmetic that makes it safe: worst case over a 16-token tile, every factor sits at \(\beta_{\min}=e^{-5}\), so the cumulative decay is \(\beta_{\min}^{16} = e^{-80} \approx 1.8\times10^{-35}\). Its reciprocal is \(e^{80} \approx 5.5\times10^{34}\) — comfortably inside BF16's ≈3.4×10³⁸. Consequence: <strong>every</strong> tile runs as a dense tensor-core matmul, and the slow position-pair diagonal path that existed to catch overflowing tiles is eliminated entirely.</p>
+
+    <div class="ascii">                 log-decay g(z)                16-token worst case
+Kimi Linear   g = -e^A·Softplus(z)    0 ──────────────► -∞    1/beta overflows BF16
+                                       safe ◄──────── overflow risk
+Kimi K3       g = g_min·Sigmoid(e^A·z)  0 ────────► -5       e^80 ≈ 5.5×10^34  fits
+                                              ▲
+                                     g_min = -5 · fixed floor · beta in (0.0067, 1)</div>
+
+    <div class="demo" id="demo-decay">
+      <div class="demo-head"><span class="dot"></span><span class="t">Why bounding the decay matters</span><span class="hint">drag g_min · hover curves</span></div>
+      <div class="demo-body cols">
+        <div class="stage">
+          <canvas id="decayCanvas" aria-label="Per-token log-decay curves: unbounded softplus mapping versus bounded sigmoid mapping with BF16 safety threshold"></canvas>
+          <div class="legend" style="margin-top:8px">
+            <span class="k"><span class="line-sw" style="background:#e34948"></span>Kimi Linear unbounded mapping</span>
+            <span class="k"><span class="line-sw" style="background:#2a78d6"></span>K3 bounded mapping</span>
+            <span class="k"><span class="line-sw" style="background:#16213c"></span>BF16-safe per-token limit −88.7 / 16</span>
+          </div>
+        </div>
+        <div class="ctrl">
+          <label class="row"><span class="lab">Floor g_min <span class="val" id="decGminVal">-5.0</span></span><input type="range" id="decGmin" min="-12" max="-2" step="0.5" value="-5"></label>
+          <div class="readout" id="decReadout">loading…</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="note"><span class="tag">Why not just clamp?</span>
+      A hard clamp is flat, so gradients die exactly where the model wants aggressive forgetting. The sigmoid mapping stays smooth and monotone, keeps every tile on the dense tensor-core path, and \(e^{A}\) lets each head learn <em>how quickly</em> it approaches the floor.
+    </div>
+
+    <h3>The full-rank output gate</h3>
+    <p>One last component before the residual add — KDA gates its own read with a full-rank, input-dependent output gate:</p>
+    <div class="mathblock">
+      <div class="mtitle">Gated output</div>
+      \[ y_t \;=\; W_o\,\Bigl[\,\mathrm{Sigmoid}(W_g\, x_t)\;\odot\;\mathrm{RMSNorm}(\tilde{o}_t)\,\Bigr] \]
+      <p class="eq-note">A <b>per-channel volume knob</b>: token \(t\) decides which channels of the attention read to amplify or mute. \(\mathrm{RMSNorm}\) standardizes the read magnitude first, so the gate multiplies a well-scaled signal rather than raw state magnitudes. Gated MLA reuses the same pattern — next chapter.</p>
+    </div>
+
+    <h3>What it costs</h3>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Design</th><th>Compute / layer</th><th>Memory while decoding</th><th>Exactness</th><th>Job in K3</th></tr></thead>
+      <tbody>
+        <tr><td>Softmax attention</td><td class="num bad">O(n²)</td><td class="num bad">KV cache grows with n</td><td>exact</td><td>—</td></tr>
+        <tr><td>Gated MLA (Ch. 04)</td><td class="num bad">O(n²)</td><td class="num">one latent vector per token</td><td>exact</td><td>1 layer in 4</td></tr>
+        <tr><td><strong>KDA</strong></td><td class="num good">O(n)</td><td class="num good">fixed d_k × d_v state, any n</td><td>approximate</td><td>3 layers in 4</td></tr>
+      </tbody>
+    </table></div>
+    <p>"Approximate" is the honest price of a fixed page: no fixed-size summary can reproduce every pairwise interaction exactly. The hybrid rhythm of Ch. 05 is how K3 pays that price only where it must. But first — the exact layer that KDA's rhythm depends on, and how <em>its</em> cache was shrunk.</p>
+  </div>
+</section>
+
+<!-- ================= CH 04 GATED MLA ================= -->
+<section class="chapter" id="ch-mla" data-title="Gated MLA — the global attention layer">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 04</span><span>Architecture · the global layer</span></div>
+    <h2 class="chap-title">Gated MLA — the global attention layer</h2>
+    <p class="lede">Full softmax attention is the only layer that sees every token pair exactly — so K3 keeps it, but strips both classic costs: the KV cache (compressed into a latent vector) and positional machinery (deleted outright).</p>
+  </div>
+
+  <div class="prose">
+    <h3>Compress, then rebuild on demand</h3>
+    <p>Multi-head Latent Attention, introduced in DeepSeek-V2 and adopted here in gated form, compresses each token's key-value representation into one low-dimensional latent vector:</p>
+    <div class="mathblock">
+      <div class="mtitle">The latent compression</div>
+      \[ c_t \;=\; W_c\, x_t \qquad\text{(compression into latent space)} \]
+      <p class="eq-note">Instead of caching full key-value vectors for each token, MLA caches <b>only \(c_t\)</b>. Keys and values are <b>reconstructed through learned up-projections during the attention computation</b>: the cache stores the summary, and the math re-expands whichever slice each head needs, when it needs it.</p>
+    </div>
+
+    <div class="analogy">
+      <span class="tag">Analogy · meeting minutes, not transcripts</span>
+      <p>Standard attention archives the full transcript of every meeting so far. MLA keeps <strong>compressed minutes</strong> — plus a learned decoder (the up-projections) that re-expands those minutes back into whichever exact quotes a question requires. The archive is far thinner; the answers are the same.</p>
+    </div>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Why is this legal? Because the latent \(c_t\) is not a lossy thumbnail chosen by hand — it is the output of a learned matrix \(W_c\) trained end-to-end <em>with</em> the up-projections that read it. The model arranges its own summary so that whatever the attention heads will later need is recoverable from it. Compression with a decoder you control is a very different bargain from compression you cannot undo.</p>
+    </div>
+
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Method</th><th>KV cache size (per token)</th><th>Illustrative: 96 heads × 128, d_latent = 1,536, BF16</th></tr></thead>
+      <tbody>
+        <tr><td>Standard MHA</td><td class="num bad">2 × d × n_heads</td><td class="num bad">2 × 96 × 128 = 24,576 values ≈ 48 KB</td></tr>
+        <tr><td>MLA</td><td class="num good">1 × d_latent (much smaller)</td><td class="num good">1 × 1,536 values ≈ 3 KB — 16× smaller</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="diagram">
+      <svg id="mlaCacheSvg" viewBox="0 0 880 250" width="100%" style="max-width:860px" role="img" aria-label="Cache footprint: standard attention caches sixteen slots per token, MLA caches one">
+        <defs><marker id="arrMla" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#45526e"/></marker></defs>
+        <g font-family="JetBrains Mono, Consolas, monospace">
+          <text x="199" y="30" text-anchor="middle" font-size="11" letter-spacing="2" fill="#9a6700">STANDARD MHA CACHE</text>
+          <text x="199" y="46" text-anchor="middle" font-size="10.5" fill="#78829a">per token, per layer</text>
+          <g fill="#fff9ec" stroke="#eda100" stroke-width="1.2">
+            <rect x="110" y="62" width="40" height="40"/><rect x="156" y="62" width="40" height="40"/><rect x="202" y="62" width="40" height="40"/><rect x="248" y="62" width="40" height="40"/>
+            <rect x="110" y="108" width="40" height="40"/><rect x="156" y="108" width="40" height="40"/><rect x="202" y="108" width="40" height="40"/><rect x="248" y="108" width="40" height="40"/>
+            <rect x="110" y="154" width="40" height="40"/><rect x="156" y="154" width="40" height="40"/><rect x="202" y="154" width="40" height="40"/><rect x="248" y="154" width="40" height="40"/>
+            <rect x="110" y="200" width="40" height="40"/><rect x="156" y="200" width="40" height="40"/><rect x="202" y="200" width="40" height="40"/><rect x="248" y="200" width="40" height="40"/>
+          </g>
+          <text x="199" y="262" text-anchor="middle" font-size="11" fill="#9a6700">2 × 96 × 128 values = 48 KB · grows with every token</text>
+          <line x1="330" y1="150" x2="600" y2="150" stroke="#45526e" stroke-width="1.4" marker-end="url(#arrMla)"/>
+          <text x="465" y="140" text-anchor="middle" font-size="12" fill="#16213c">same information, 16× fewer slots</text>
+          <text x="700" y="30" text-anchor="middle" font-size="11" letter-spacing="2" fill="#1c5cab">MLA CACHE</text>
+          <text x="700" y="46" text-anchor="middle" font-size="10.5" fill="#78829a">per token, per layer</text>
+          <rect x="680" y="62" width="40" height="40" fill="#f5f8ff" stroke="#2a78d6" stroke-width="1.4"/>
+          <text x="700" y="120" text-anchor="middle" font-size="11" fill="#1c5cab">1 × 1,536 latent = 3 KB</text>
+          <text x="700" y="138" text-anchor="middle" font-size="10.5" fill="#78829a">K, V rebuilt by up-projections</text>
+        </g>
+      </svg>
+      <div class="cap">One square = one cached vector-slot per token per layer: 16 slots vs 1 (the KB figures use the illustrative BF16 dims from the table).</div>
+    </div>
+
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <p>The deal MLA strikes: <strong>trade recompute for storage</strong>. The up-projections run inside the attention computation, every time, for every head — so FLOPs per token go up slightly while the bytes-per-token that must live in HBM (and ride through prefix caching, eviction, and context-parallel gathers) drop by an order of magnitude. At 1M-token contexts, where the paper reports caches in the hundreds of GB per request for naive designs, that is the trade you want. Note the compounding with Ch. 03: the same 3 KB/token figure is what makes the hybrid stack's quadratic tail affordable in the memory-wall demo.</p>
+    </div>
+
+    <h3>NoPE — deleting position itself</h3>
+    <p>Unlike Kimi K2, Kimi K3 applies <strong>No Position Encoding</strong> to all MLA layers: no RoPE, no ALiBi, nothing. That sounds reckless for an exact global layer, until you remember who sits downstairs:</p>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>What did positional encoding do, anyway? Attention scores are dot products, and dot products are order-blind — "dog bites man" and "man bites dog" score identically without extra help. RoPE fixes this by rotating queries and keys by position-dependent angles so scores feel the relative gap; ALiBi instead subtracts a distance-based penalty. Both inject <em>position</em> into layers whose content math is otherwise position-free. K3's bet: the KDA layers already feel position through their ordered recurrence — so the global layers skip it entirely.</p>
+    </div>
+
+    <div class="note"><span class="tag">Division of labor</span>
+      <strong>KDA layers</strong> provide position-sensitive, recency-aware mixing — their recurrent gating and decay implicitly encode order and distance. <strong>MLA layers</strong> provide unrestricted, position-free <em>global content interaction</em>. Neither has to fake what the other does well.
+    </div>
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <p>The operational payoff: because no MLA parameter depends on a positional scheme, extending context length requires <strong>no modification of positional-encoding parameters at all</strong> — no RoPE rescaling, no interpolation. The paper's long-context curriculum (8K → 64K → 256K → 1M) extrapolates without touching position machinery; context extension becomes a data-and-schedule problem instead of an architecture surgery. Recall from Ch. 01 that RoPE rotation angles depend on the maximum wavelength the layer was trained for — deleting them deletes that entire migration headache.</p>
+    </div>
+
+    <h3>The full-rank output gate</h3>
+    <p>Same as KDA, Gated MLA closes with an input-dependent gate on the attention read:</p>
+    <div class="mathblock">
+      <div class="mtitle">Gated output</div>
+      \[ y_t \;=\; W_o\,\Bigl[\,\mathrm{Sigmoid}(W_g\, x_t)\;\odot\;\tilde{o}_t\,\Bigr] \]
+      <p class="eq-note">Identical pattern to Ch. 03's gate — sigmoid gains from the token, multiplied channel-wise into the attention output, then the output projection. The two attention families even share their final shape: whatever happens inside, what reaches the residual stream is a gated, per-token-modulated mixture.</p>
+    </div>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Sometimes a token's global read is mostly distraction — one weird word that matches everything. The gate is the model's mute button: each channel can be turned down for this token only, without touching any other token's output.</p>
+    </div>
+
+    <details class="derive lvl lvl-phd"><summary>Derivation · why FP32 accumulation pays for a doubled tile</summary><div class="body">
+      <p>Flash-style attention kernels accumulate the weighted-value sum into an output tile held on chip. In BF16, each partial-sum rounding step introduces error biased away from zero (BF16 has coarse mantissa but wide exponent), and inside attention those steps repeat per key block per head — then compound across 93 layers and trillions of training tokens. The fix: keep the <strong>attention output accumulation in FP32 during training</strong>.</p>
+      <p>The bill arrives immediately: FP32 doubles the on-chip footprint of the output tile. SRAM per SM is fixed, so something else must give. Shrinking the KV staging buffers would cut the streaming bandwidth-overlap the kernel's performance depends on. The redesign instead overlaps the enlarged output tile with KV staging buffers in place of the query tile — query tiles are small and revisited cheaply, KV blocks are the traffic that must not stall. Same math, same precision, different memory choreography: stability engineering disguised as kernel work, exactly like KDA's bounded decay.</p>
+    </div></details>
+
+    <div class="note"><span class="tag">Cross-reference · Ch. 01</span>
+      The number-format table in Chapter 01 listed FP32's job as "attention output accumulation" — this section is that cell of the table, told properly.
+    </div>
+
+    <div class="grid3">
+      <div class="statcard"><div class="big" style="color:var(--blue-deep)">1 × d_latent</div><div class="sub">cached per token</div><p style="margin:10px 0 0;font-size:14.5px;color:var(--ink-2)">vs 2 × d × n_heads for standard MHA — keys and values are rebuilt on the fly by learned up-projections.</p></div>
+      <div class="statcard"><div class="big" style="color:var(--amber-deep)">NoPE</div><div class="sub">no RoPE · no ALiBi</div><p style="margin:10px 0 0;font-size:14.5px;color:var(--ink-2)">Position comes from KDA's ordered recurrence; MLA stays position-free — so context extension needs no rescaling.</p></div>
+      <div class="statcard"><div class="big" style="color:var(--violet)">FP32</div><div class="sub">attention output accumulation</div><p style="margin:10px 0 0;font-size:14.5px;color:var(--ink-2)">During training only, fixing biased BF16 rounding in flash attention at the cost of a doubled on-chip output tile.</p></div>
+    </div>
+
+    <p>That is the whole layer: exact global mixing, one small cached vector per token, no positional baggage, a per-token output gate, and numerics honest enough to stay stable at 2.8T parameters. What is missing is a schedule — how often to run it. That is the rhythm of the next chapter.</p>
+  </div>
+</section>
+
+<!-- ================= CH 05 HYBRID ================= -->
+<section class="chapter" id="ch-hybrid" data-title="Hybrid attention — the 3:1 rhythm">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 05</span><span>Architecture · the rhythm</span></div>
+    <h2 class="chap-title">Hybrid attention — the 3:1 rhythm</h2>
+    <p class="lede">KDA is cheap but approximate; MLA is exact but expensive. Kimi K3 refuses to choose, alternating three linear layers with one exact global layer per block — and rigging the ending so the model's very last word on any token is always a global one.</p>
+  </div>
+
+  <div class="prose">
+    <h3>The block anatomy</h3>
+    <p>Each of the backbone's blocks follows the same beat: three KDA layers, each followed by a Stable LatentMoE, then one Gated MLA layer followed by another LatentMoE. The ratio repeats throughout the 93-layer stack:</p>
+    <div class="ascii">BLOCK n   ·   the ratio repeats across the 93-layer backbone
+┌────────────────────────────────────────────────┐
+│  KDA       →   LatentMoE        3:1 rhythm:    │
+│  KDA       →   LatentMoE        three cheap,   │
+│  KDA       →   LatentMoE        recent-focused │
+│  Gated MLA →   LatentMoE        summarizers…   │
+│                                 …then one exact│
+│                                    global pass │
+└────────────────────────────────────────────────┘
+after the final block: ONE more Gated MLA layer,
+so the network's last word is always global.</div>
+
+    <p>Every attention layer — cheap or exact — hands its output to a Stable LatentMoE (896 routed experts, 16 active per token; Ch. 07). So the block is really two interleaved rhythms: the 3:1 attention rhythm down the depth axis, and a constant expert-mixing beat after every layer.</p>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Why not all-KDA, or all-MLA? All-KDA and every token's history is squeezed through one fixed-size page — fine for recency, lossy for "the fact stated 400,000 tokens ago contradicts this". All-MLA and every token carries a growing transcript — exact, and unaffordable. The 3:1 rhythm is the compromise: mostly summaries, with a scheduled full look that keeps the summaries honest.</p>
+    </div>
+
+    <div class="grid3">
+      <div class="statcard"><div class="big" style="color:var(--blue-deep)">3 : 1</div><div class="sub">KDA : Gated MLA per block</div><p style="margin:10px 0 0;font-size:14.5px;color:var(--ink-2)">Repeated across all blocks of the 93-layer backbone; each attention layer followed by Stable LatentMoE.</p></div>
+      <div class="statcard"><div class="big" style="color:var(--amber-deep)">75% / 25%</div><div class="sub">linear efficiency / exact quality</div><p style="margin:10px 0 0;font-size:14.5px;color:var(--ink-2)">The paper's own accounting of what the 3:1 mix buys: most of linear attention's efficiency, a fixed share of exact global passes.</p></div>
+      <div class="statcard"><div class="big" style="color:var(--violet)">+1</div><div class="sub">final global layer</div><p style="margin:10px 0 0;font-size:14.5px;color:var(--ink-2)">One extra Gated MLA at the very end of the stack, so the final layer is always full attention.</p></div>
+    </div>
+
+    <div class="analogy">
+      <span class="tag">Analogy · standups and all-hands</span>
+      <p><strong>KDA is a daily standup</strong> — quick, efficient, focused on what happened recently; you can hold them endlessly without anyone burning out. <strong>Gated MLA is the quarterly all-hands</strong> — expensive to convene, everyone in the room, nothing lost to summarization. A healthy company (and a healthy transformer) does mostly standups, with all-hands at fixed intervals nobody is allowed to skip.</p>
+    </div>
+
+    <h3>The trade-off, priced honestly</h3>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Layer type</th><th>Memory / compute per layer</th><th>What it cannot do</th><th>Share of stack</th></tr></thead>
+      <tbody>
+        <tr><td>KDA (linear attention)</td><td class="num good">O(n) memory · O(n) compute</td><td>exact pairwise modeling — the fixed-size state is a summary, not a transcript</td><td class="num">3 of every 4 attention layers</td></tr>
+        <tr><td>Gated MLA (full attention)</td><td class="num bad">O(n²) memory · O(n²) compute</td><td>nothing exactness-wise — it pays for that in cache and FLOPs</td><td class="num">1 of every 4 (+1 at the end)</td></tr>
+      </tbody>
+    </table></div>
+    <p>The paper's own accounting: by using 3 KDA layers for every 1 MLA layer, Kimi K3 gets roughly <strong>75% of the efficiency of linear attention with 25% of the quality contribution of full attention</strong> — most of linear-attention efficiency while keeping periodic exact global passes. In practice the quadratic layers are rare enough that the cache crossover from Ch. 03's memory demo (~1.5K tokens for the whole hybrid stack vs MLA-everywhere) arrives early, while the exact layers still sweep the entire context four times as often as any token recency heuristic could.</p>
+
+    <div class="note"><span class="tag">The rigged ending</span>
+      An additional Gated MLA sits at the <strong>very end</strong> of the stack, so the final layer is always global attention: whatever compression happened earlier, the last representation the model reads out was formed with access to every token simultaneously.
+    </div>
+
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <p>The rhythm propagates into systems design. Serving must manage <em>two fundamentally different caches jointly</em> at million-token contexts: per-token MLA latent blocks that grow with \(n\), and fixed-size KDA states that do not. K3 packs KDA states into the same paged block pool as the MLA KV cache — one allocation, reference-counting, and eviction path for both — and during agentic RL, KDA states are offloaded and prefetched together with their corresponding MLA KV blocks. One architecture decision, echoing through kernels and schedulers for chapters.</p>
+    </div>
+
+    <details class="derive lvl lvl-phd"><summary>Derivation · how much the 3:1 mix actually saves</summary><div class="body">
+      <p>Let a KDA layer cost \(c_1 n\) (state updates scale linearly) and an MLA layer cost \(c_2 n^2\). One hybrid block then costs \(3c_1 n + c_2 n^2\) versus \(4c_2 n^2\) for full attention everywhere:</p>
+      \[ \frac{3c_1 n + c_2 n^2}{4 c_2 n^2} \;=\; \frac14 + \frac{3c_1}{4 c_2}\cdot\frac{1}{n} \;\xrightarrow{n \to \infty}\; \frac14 \]
+      <p>The quadratic bill shrinks toward a quarter of an all-MLA model as \(n\) grows — the long-context regime where the KV cache, not weights, dominates serving cost. The same arithmetic runs on the cache side with the illustrative dims of Ch. 03's demo: 23 quadratic layers instead of 70 moves the total-cache crossover down to ~1.5K tokens, beyond which the entire 93-layer hybrid stack carries less state than an all-MLA design of equal depth.</p>
+    </div></details>
+
+    <details class="derive lvl lvl-eng"><summary>Worked example · cache arithmetic for one hybrid stack</summary><div class="body">
+      <p>Using the illustrative dimensions from Ch. 03's memory-wall demo (96 heads × 128 d_head, d_latent = 1,536, BF16), a full hybrid stack at \(n = 100{,}000\) tokens holds:</p>
+      <ul>
+        <li><strong>KDA part:</strong> 70 layers × \(96 \times 128 \times 128 \times 2\) bytes ≈ <strong>220 MB — fixed forever</strong>, independent of \(n\).</li>
+        <li><strong>MLA part:</strong> 23 layers × 3,072 bytes × \(10^5\) ≈ <strong>7.1 GB</strong> — grows linearly.</li>
+        <li><strong>All-full-attention counterfactual:</strong> 70 layers × 49,152 bytes × \(10^5\) ≈ <strong>344 GB</strong>.</li>
+      </ul>
+      <p>The fixed states are why the serving system can pack KDA checkpoints into sparse boundaries while MLA blocks get fine-grained 512-token prefix hashing — one cache is a constant you can preallocate; the other is a stream you must page.</p>
+    </div></details>
+
+    <p>A small easter egg in this site's margin: the table-of-contents dots follow the same rhythm — every fourth dot is amber and round, the MLA layer among its blue square siblings.</p>
+
+    <div class="demo" id="demo-hybrid">
+      <div class="demo-head"><span class="dot"></span><span class="t">Tune the rhythm yourself</span><span class="hint">drag sliders &middot; compare</span></div>
+      <div class="demo-body cols">
+        <div class="stage"><canvas id="hybCanvas" height="300"></canvas></div>
+        <div class="ctrl">
+          <label class="row"><span class="lab">Context n <span class="val" id="hybNVal">128K</span></span><input type="range" id="hybN" min="0" max="100" value="70"></label>
+          <label class="row"><span class="lab">Exact (MLA) layer share <span class="val" id="hybFVal">25%</span></span><input type="range" id="hybF" min="0" max="100" value="25"></label>
+          <div class="legend">
+            <span class="k"><span class="swatch" style="background:#2a78d6"></span>this mix</span>
+            <span class="k"><span class="swatch" style="background:#a7a59d"></span>all-exact baseline</span>
+          </div>
+          <div class="readout" id="hybReadout"></div>
+        </div>
+      </div>
+    </div>
+
+    <p>One more subtlety makes the rhythm trainable at 93 layers deep: layers must not depend solely on the immediately preceding layer, or information degrades like a game of telephone. That fix — Attention Residuals, where every layer can reach back to <em>all</em> previous layers — is next.</p>
+  </div>
+</section>

@@ -1,0 +1,422 @@
+<!-- ============================================================ -->
+<!-- CH 10 · PER-HEAD MUON                                        -->
+<!-- ============================================================ -->
+<section class="chapter" id="ch-muon" data-title="Per-Head Muon — the independent head optimizer">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 10</span><span>Training · optimization</span></div>
+    <h2 class="chap-title">Per-Head Muon — the independent head optimizer</h2>
+    <p class="lede">Every parameter in a 2.8T model is nudged by an optimizer billions of times. Kimi K3's choice: Muon, which orthogonalizes the momentum before each step — applied not to whole projection matrices, but separately for each of the 96 attention heads.</p>
+  </div>
+
+  <div class="prose">
+    <h3>The optimizer ladder</h3>
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Optimizers are the training loop's steering. Four rungs take you from 1990 to today:</p>
+      <ul>
+        <li><strong>SGD</strong> — move each weight against its current gradient \(G_t\). Cheap, but noisy and slow in ravines.</li>
+        <li><strong>Momentum</strong> — keep an exponentially-smoothed velocity \(M_t\) of past gradients and move along that instead. Oscillations cancel; consistent directions accelerate.</li>
+        <li><strong>Adam</strong> — additionally rescales each coordinate by its own running magnitude, so a weight with tiny gradients still moves.</li>
+        <li><strong>Muon</strong> — treats matrix-shaped weights as matrices, not as piles of independent numbers. It takes the momentum matrix \(M_t\) and <em>orthogonalizes</em> it before applying the update.</li>
+      </ul>
+      <p>Muon is designed specifically for matrix parameters (weights, not biases): it nudges weight matrices toward approximate orthogonality, which improves gradient flow and training stability at scale.</p>
+    </div>
+
+    <div class="mathblock">
+      <div class="mtitle">Muon update, then Per-Head Muon</div>
+      \[ M_t \;=\; \mu\, M_{t-1} + G_t, \qquad W \;\leftarrow\; W - \eta\; \mathcal{O}(M_t) \]
+      \[ \text{Per-Head (K3):}\quad \text{partition } Q = [\,\mathrm{head}_1 \,\|\, \mathrm{head}_2 \,\|\, \cdots \,\|\, \mathrm{head}_{96}\,],\quad \text{for each head } h:\;\; M_h = \mathcal{O}(\mathrm{momentum}_h),\;\; Q_h \leftarrow Q_h - \eta\, M_h \]
+      <p class="eq-note">\(\mathcal{O}(\cdot)\) orthogonalizes a matrix via Newton–Schulz iteration (below). <b>\(\mu\)</b> is the momentum coefficient, <b>\(\eta\)</b> the learning rate. The only change K3 makes is the granularity: \(\mathcal{O}\) acts on each head's block of the momentum independently rather than on the full \(Q/K/V\) projection matrix.</p>
+    </div>
+
+    <p><strong>The intuition.</strong> A raw gradient matrix usually has one or two dominant singular directions and many feeble ones. Orthogonalization equalizes the update across directions, so every singular direction of the momentum moves with comparable magnitude — no direction is starved, none bulldozes the rest. That balance is what improves gradient flow and keeps deep training stable.</p>
+
+    <details class="derive lvl lvl-phd"><summary>Researcher · Newton–Schulz orthogonalization, term by term</summary><div class="body">
+      <p>\(\mathcal{O}(M)\) is computed by the quintic Newton–Schulz iteration,</p>
+      \[ X_{k+1} \;=\; aX_k \;+\; b\,(X_k X_k^{\top} X_k) \;+\; c\,(X_k X_k^{\top} X_k X_k^{\top} X_k), \qquad X_0 = M/\lVert M \rVert \]
+      <p>with coefficients \((a,b,c) \approx (3.4445,\,-4.7750,\,2.0315)\). These values come from the <strong>public Muon algorithm</strong> (Keller Jordan et al., 2024); the K3 report describes the orthogonalization scheme but does not list coefficients, so we cite them here explicitly.</p>
+      <p>Why it works: every term is a polynomial in \(XX^\top\), so all iterates share singular vectors with \(M\) — only the singular values change. Writing \(\sigma_i\) for the singular values, each iteration maps \(\sigma_i \mapsto p(\sigma_i)\) with \(p(\sigma) = a\sigma + b\sigma^3 + c\sigma^5\). This cubic-in-\(X^\top X\) map pushes large singular values down and small ones up, driving the spectrum toward 1 while preserving singular vectors. The fixed point is the <em>polar factor</em>: \(\mathcal{O}(M) \approx U V^{\top}\) if \(M = U \Sigma V^{\top}\) — exactly the "sign of the matrix", i.e. an approximately orthogonal matrix whose row/column spaces align with the momentum's. Convergence is quadratic near orthogonality, and because the iteration needs only matrix multiplications (\(O(n^3)\) per step, GEMM-friendly), it never forms an SVD on the critical path.</p>
+    </div></details>
+
+    <h3>The problem with orthogonalizing the whole matrix</h3>
+    <p>A multi-head attention layer stores \(Q, K, V\) as single wide matrices, e.g. \(Q = [\mathrm{head}_1 \,\|\, \mathrm{head}_2 \,\|\, \cdots \,\|\, \mathrm{head}_{96}]\). Apply vanilla Muon and the <em>entire</em> matrix is orthogonalized together — one shared update direction for 96 heads:</p>
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <ul>
+        <li>Heads with larger gradients dominate the shared update direction;</li>
+        <li>smaller-scale heads receive insufficiently normalized updates;</li>
+        <li>the result: uneven learning dynamics across the 96 heads — some heads race, others crawl.</li>
+      </ul>
+      <p>K3's fix (Per-Head Muon) partitions the momentum along the head dimension and orthogonalizes each head's block independently, so every head gets its own well-conditioned step.</p>
+    </div>
+
+    <div class="demo" id="demo-muon">
+      <div class="demo-head"><span class="dot"></span><span class="t">Watch orthogonalization equalize directions</span><span class="hint">drag slider · hover the plot</span></div>
+      <div class="demo-body cols">
+        <div class="stage">
+          <svg id="muonPlot" class="plot" role="img" aria-label="Sorted normalized singular values of a skewed 24 by 24 momentum matrix before and after Newton-Schulz iterations"></svg>
+          <div class="legend" style="margin-top:8px">
+            <span class="k"><span class="line-sw" style="background:#898781"></span>before · skewed momentum σ<sub>i</sub>/σ<sub>max</sub></span>
+            <span class="k"><span class="line-sw" style="background:#2a78d6"></span>after k Newton–Schulz iterations</span>
+          </div>
+        </div>
+        <div class="ctrl">
+          <label class="row"><span class="lab">NEWTON–SCHULZ ITERS <span class="val" id="muonIterVal">0</span></span><input type="range" id="muonIter" min="0" max="5" step="1" value="0"></label>
+          <div class="readout" id="muonReadout"></div>
+          <p style="font-size:12.5px;color:var(--ink-2);margin:0">A synthetic momentum matrix built with singular values spread from 1 down to 0.05. Each quintic NS step flattens the sorted spectrum toward 1 — the flat blue line is what "every direction moves equally" looks like numerically.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <p>Mechanically, nothing about the optimizer changes — only the axis of the split:</p>
+      <div class="ascii"><span class="c-dim"># full-matrix Muon (K2-style baseline)</span>
+momentum Q: [ h1 | h2 | h3 | ......... | h96 ]   <span class="c-w">one orthogonalize(·) over all columns</span>
+                    ↓
+update:  Q ← Q − η · O([h1|h2|…|h96])            <span class="c-w">dominant heads steer the whole step</span>
+
+<span class="c-dim"># Per-Head Muon (Kimi K3)</span>
+for h in 1..96:                                   <span class="c-b">96 independent orthogonalizations</span>
+    M_h = orthogonalize(momentum_h)
+    Q_h ← Q_h − η · M_h</div>
+      <p>Each head of K3's Gated MLA layers owns a narrow block of \(Q, K, V\); the blocks are disjoint by construction, so the per-head updates compose into exactly the same overall matrix shape — no cross-head coupling, no extra state.</p>
+    </div>
+
+    <div class="analogy">
+      <span class="tag">Analogy · one coach vs ninety-six personal coaches</span>
+      <p><strong>Full-matrix Muon:</strong> one coach trains all 96 athletes with the same program. The strongest athletes set the pace and dominate every session; the weaker ones never get the load they need.</p>
+      <p><strong>Per-Head Muon:</strong> each of the 96 athletes has a personal coach designing a program tailored to their needs. Same gym, same budget — everyone improves.</p>
+    </div>
+
+    <h3>Full matrix vs per head, side by side</h3>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Dimension</th><th>Full-matrix Muon</th><th>Per-Head Muon (Kimi K3)</th></tr></thead>
+      <tbody>
+        <tr><td>Orthogonalized unit</td><td>the entire \(Q/K/V\) projection matrix at once</td><td>each head's momentum block, independently</td></tr>
+        <tr><td>Update direction</td><td class="bad">one direction shared by all 96 heads</td><td class="good">one direction per head</td></tr>
+        <tr><td>Large-gradient heads</td><td class="bad">dominate the shared update direction</td><td class="good">their influence stays inside their own block</td></tr>
+        <tr><td>Small-scale heads</td><td class="bad">insufficiently normalized updates</td><td class="good">normalized as well as any other head</td></tr>
+        <tr><td>Learning dynamics</td><td class="bad">uneven across the 96 heads</td><td class="good">even</td></tr>
+        <tr><td>Newton–Schulz cost</td><td>one \(O(n^3)\) run on the full matrix</td><td class="good">cheaper: many runs on tall per-head blocks</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Why do heads differ in gradient scale at all? The 96 heads specialize — different heads track different relations — so their gradients arrive with different magnitudes, and nothing in the loss forces them to stay comparable. Under full-matrix orthogonalization that natural spread leaks into the update itself; Per-Head Muon simply refuses to let one head's magnitude set another head's step.</p>
+    </div>
+
+    <h3>The free bonus: lower cost</h3>
+    <p>Orthogonalizing 96 small blocks instead of one huge matrix is also <em>cheaper</em>. Newton–Schulz iterations on tall per-head blocks cost less than on the full projection matrix, since orthogonalization scales as \(O(n^3)\) in the matrix size. Splitting a wide \(d \times 96r\) matrix into 96 blocks of \(d \times r\) turns cubic scaling into an ally: sum the cubes of the parts, get far less than the cube of the whole. Better learning dynamics <em>and</em> fewer FLOPs — rare in optimization.</p>
+
+    <div class="note"><span class="tag">Where this shows up again</span>
+      Per-Head Muon plus weight clipping carries over from Kimi K2 into K3's pre-training recipe (Ch. 12). The orthogonalization also gets a systems-level treatment in the infrastructure chapters: instead of all-gathering full parameter matrices, each rank retrieves only the shards of its locally-owned parameters over P2P, with communication and computation pipelined at chunk granularity.</div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<!-- CH 11 · NATIVE VISION / MOONVIT-V2                           -->
+<!-- ============================================================ -->
+<section class="chapter" id="ch-vision" data-title="MoonViT-V2 — native vision, trained from scratch">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 11</span><span>Architecture · vision</span></div>
+    <h2 class="chap-title">MoonViT-V2 — native vision, trained from scratch</h2>
+    <p class="lede">Every recent multimodal model borrowed its eyes from a contrastively-pretrained teacher. Kimi K3 refused the loan: MoonViT-V2 is trained from zero with plain next-token prediction, inside the language objective — and matches the SigLIP-initialized baseline anyway.</p>
+  </div>
+
+  <div class="prose">
+    <h3>The philosophy: no borrowed eyes</h3>
+    <p>Previous practice — including Kimi K2.5 — initialized the vision encoder from a pre-trained contrastive model such as <strong>SigLIP</strong>, then hoped joint training would adapt it. Kimi K3 trains <strong>MoonViT-V2 entirely from scratch with next-token prediction</strong>: the encoder has never seen any objective other than "help predict the next token".</p>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Why give up a head start? Three reasons, all from the report:</p>
+      <ol>
+        <li><strong>Training stability.</strong> Joint optimization of an initialized (frozen-pretrained) encoder + LLM is unstable: the SigLIP-initialized MoonViT-3D shows persistently higher gradient norms with frequent spikes, while MoonViT-V2 remains stable throughout training.</li>
+        <li><strong>Better representations.</strong> Next-token prediction shapes the encoder's features <em>for language modeling</em>. A contrastive loss favors global semantics over fine-grained textual cues — exactly the details ("the third red switch", small text, symbols) that token prediction needs.</li>
+        <li><strong>The results hold up.</strong> MoonViT-V2 matches the SigLIP-initialized baseline across vision evaluations — experimental proof that contrastive pre-training is unnecessary for this design.</li>
+      </ol>
+    </div>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>What contrastive training optimizes: SigLIP-style encoders learn by checking whether an image and a caption <em>belong together</em> — a whole-image vs whole-sentence matching game. That is excellent for retrieval ("is this photo of a beach?") but it rewards global gist over the fine-grained textual cues that next-token prediction lives on: exact symbols, small labels, the order of tokens in a document. K3 wanted eyes shaped for prediction, not for matching.</p>
+    </div>
+
+    <h3>Initialized vs from scratch, side by side</h3>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Dimension</th><th>SigLIP-initialized (MoonViT-3D)</th><th>From scratch (MoonViT-V2)</th></tr></thead>
+      <tbody>
+        <tr><td>Starting point</td><td>contrastively pre-trained weights</td><td class="good">random init, trained inside the LLM objective</td></tr>
+        <tr><td>Gradient norms</td><td class="bad">persistently higher, frequent spikes</td><td class="good">stable throughout training</td></tr>
+        <tr><td>Feature shaping</td><td>contrastive — favors global semantics</td><td class="good">next-token — fine-grained textual cues</td></tr>
+        <tr><td>Vision evaluations</td><td>the baseline</td><td class="good">matches the baseline</td></tr>
+      </tbody>
+    </table></div>
+
+    <div class="analogy">
+      <span class="tag">Analogy · raise a bilingual child</span>
+      <p>Hiring a SigLIP-initialized encoder is like hiring a translator who grew up speaking another language and retraining them on yours: their habits (contrastive, global-semantics features) are baked in, and retraining fights those habits — sometimes violently, hence the gradient spikes.</p>
+      <p>K3 instead raises a bilingual child: the vision encoder grows up <em>inside</em> the language objective from day one. No unlearning phase, no accent to fight — and it reaches the same competence as the retrained adult.</p>
+    </div>
+
+    <h3>Architecture</h3>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Property</th><th>MoonViT-V2</th><th>Note</th></tr></thead>
+      <tbody>
+        <tr><td>Depth</td><td class="num">27 layers</td><td>Vision Transformer</td></tr>
+        <tr><td>Parameters</td><td class="num">~401 M</td><td>&lt;0.02% of K3's 2.8 T total</td></tr>
+        <tr><td>Normalization</td><td>RMSNorm</td><td>same choice as the LLM backbone</td></tr>
+        <tr><td>Bias terms</td><td class="num good">none</td><td>no bias in linear/attention projections</td></tr>
+        <tr><td>Patch size</td><td class="num">14 px</td><td>image → patch grid before attention</td></tr>
+        <tr><td>Attention heads</td><td class="num">12</td><td>per layer</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>The processing pipeline</h3>
+    <div class="diagram">
+      <svg viewBox="0 0 920 210" style="max-width:920px" width="100%" role="img" aria-label="MoonViT-V2 pipeline: image, patching, spatial attention, temporal attention, temporal pooling, pixel shuffle, MLP, LLM">
+        <defs><marker id="vArr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#45526e"/></marker></defs>
+        <g font-family="JetBrains Mono" font-size="10.5" text-anchor="middle">
+          <rect x="10" y="60" width="80" height="46" rx="8" fill="#fff" stroke="#c3c2b7"/><text x="50" y="80" fill="#16213c">IMAGE</text><text x="50" y="96" fill="#78829a">/ video</text>
+          <rect x="114" y="60" width="88" height="46" rx="8" fill="#fff" stroke="#2a78d6"/><text x="158" y="80" fill="#1c5cab">PATCHING</text><text x="158" y="96" fill="#78829a">14×14 px</text>
+          <rect x="226" y="60" width="122" height="46" rx="8" fill="#f5f8ff" stroke="#2a78d6" stroke-width="1.5"/><text x="287" y="80" fill="#1c5cab">SPATIAL ATTENTION</text><text x="287" y="96" fill="#78829a">intra-frame</text>
+          <rect x="372" y="60" width="124" height="46" rx="8" fill="#f0faf6" stroke="#1baf7a" stroke-width="1.5"/><text x="434" y="80" fill="#0c7a55">TEMPORAL ATTN</text><text x="434" y="96" fill="#78829a">inter-frame</text>
+          <rect x="520" y="60" width="108" height="46" rx="8" fill="#fff9ec" stroke="#eda100"/><text x="574" y="80" fill="#9a6700">TEMPORAL POOL</text><text x="574" y="96" fill="#78829a">compress frames</text>
+          <rect x="652" y="60" width="102" height="46" rx="8" fill="#eceafc" stroke="#4a3aa7"/><text x="703" y="80" fill="#4a3aa7">PIXEL SHUFFLE</text><text x="703" y="96" fill="#78829a">÷4 tokens</text>
+          <rect x="778" y="60" width="54" height="46" rx="8" fill="#fff" stroke="#4a3aa7"/><text x="805" y="88" fill="#4a3aa7">MLP</text>
+          <rect x="854" y="60" width="58" height="46" rx="8" fill="#16213c"/><text x="883" y="88" fill="#ffc65c">LLM</text>
+          <line x1="90" y1="83" x2="110" y2="83" stroke="#45526e" stroke-width="1.4" marker-end="url(#vArr)"/>
+          <line x1="202" y1="83" x2="222" y2="83" stroke="#45526e" stroke-width="1.4" marker-end="url(#vArr)"/>
+          <line x1="348" y1="83" x2="368" y2="83" stroke="#45526e" stroke-width="1.4" marker-end="url(#vArr)"/>
+          <line x1="496" y1="83" x2="516" y2="83" stroke="#45526e" stroke-width="1.4" marker-end="url(#vArr)"/>
+          <line x1="628" y1="83" x2="648" y2="83" stroke="#45526e" stroke-width="1.4" marker-end="url(#vArr)"/>
+          <line x1="754" y1="83" x2="774" y2="83" stroke="#45526e" stroke-width="1.4" marker-end="url(#vArr)"/>
+          <line x1="832" y1="83" x2="850" y2="83" stroke="#45526e" stroke-width="1.4" marker-end="url(#vArr)"/>
+          <path d="M 287 110 C 340 162 392 162 430 112" fill="none" stroke="#78829a" stroke-dasharray="4 3" stroke-width="1"/>
+          <path d="M 434 112 C 486 152 552 156 570 112" fill="none" stroke="#78829a" stroke-dasharray="4 3" stroke-width="1"/>
+        </g>
+      </svg>
+      <div class="cap">Image → Patching → Spatial Attention (intra-frame) → Temporal Attention (inter-frame) → Temporal Pooling → Pixel Shuffle → MLP → LLM. The dashed arc: spatial and temporal attention factorize video understanding into within-frame and across-frame passes.</div>
+    </div>
+
+    <h3>Video without a separate video model</h3>
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <ul>
+        <li><strong>Fully shared parameters:</strong> images and videos go through the same weights — there is no separate video tower.</li>
+        <li><strong>Factorized attention:</strong> attention is split into intra-frame <em>spatial</em> (within each frame) and inter-frame <em>temporal</em> (across frames), instead of one expensive joint spatio-temporal attention.</li>
+        <li><strong>Temporal pooling:</strong> after temporal attention, pooling compresses tokens along the time dimension, so a clip costs far fewer tokens than frame-by-frame encoding.</li>
+      </ul>
+      <p>A still image is just the degenerate case: one frame, temporal attention trivially reduces to identity-ish mixing, and pooling has nothing to compress.</p>
+    </div>
+
+    <h3>Pixel shuffle: paying for high resolution</h3>
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Before projecting visual features into the LLM, a <strong>pixel-shuffle</strong> operation with <strong>2×2 downsampling</strong> packs each 2×2 neighborhood of feature cells into one channel-stacked token — reducing visual tokens by <strong>4×</strong> with almost no information loss. This is what keeps inputs up to <strong>3584 × 3584 pixels</strong> affordable inside the 1M-token context window.</p>
+    </div>
+    <details class="derive lvl lvl-phd"><summary>Researcher · the token-budget arithmetic (worked check)</summary><div class="body">
+      <p>Arithmetic on the report's own numbers (patch size 14, 2×2 pixel shuffle): a 3584 × 3584 image cut into 14-px patches gives \(3584/14 = 256\) patches per side,</p>
+      \[ N_{\text{patches}} \;=\; 256 \times 256 \;=\; 65{,}536 \quad\longrightarrow\quad N_{\text{tokens}} \;=\; \tfrac{65{,}536}{4} \;=\; 16{,}384 \]
+      <p>i.e. roughly 16K tokens for a maximum-resolution frame — about 1.6% of the 1M-token budget. Without the ÷4 pixel shuffle it would be 65,536 tokens per image, and a handful of document pages or video frames would crowd out the text context entirely. The MLP after pixel shuffle re-projects the channel-packed tokens into the LLM's embedding space.</p>
+    </div></details>
+
+    <div class="note"><span class="tag">Connection to Ch. 12</span>
+      MoonViT-V2 is not trained separately and bolted on: language and vision are jointly optimized <em>from the start</em>, with visual and textual tokens interleaved in one next-token objective (see Pre-Training). The encoder's stability advantage only materializes because of that native setup.</div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<!-- CH 12 · PRE-TRAINING                                         -->
+<!-- ============================================================ -->
+<section class="chapter" id="ch-pretrain" data-title="Pre-training — data, scaling laws, recipe">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 12</span><span>Training · pre-training</span></div>
+    <h2 class="chap-title">Pre-training: data, scaling laws, and the recipe</h2>
+    <p class="lede">K3's headline training claim is an efficiency one: ~2.5× better scaling than Kimi K2 — the same validation loss for 2.5× less compute. It was bought with retuned hyperparameters, a cleaner data engine, and one stubborn finding about learning-rate schedules.</p>
+  </div>
+
+  <div class="prose">
+    <h3>What the model reads: five domains</h3>
+    <p>K3's diet is four primary text domains plus a large-scale vision corpus. Each domain gets its own treatment pipeline:</p>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Domain</th><th>Processing</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Web Text</strong></td><td>rule-based heuristics + classifier-based quality scoring + deduplication</td></tr>
+        <tr><td><strong>Code</strong></td><td>a curated code corpus</td></tr>
+        <tr><td><strong>Mathematics</strong></td><td>rephrased with style- and perspective-diverse prompting · chunk-wise autoregressive generation · fidelity verification</td></tr>
+        <tr><td><strong>Knowledge</strong></td><td>rephrased similarly to mathematics</td></tr>
+        <tr><td><strong>Vision</strong></td><td>captions · interleaved image-text documents · OCR · perception · video · visual coding data</td></tr>
+      </tbody>
+    </table></div>
+    <p>The math pipeline is the interesting one: instead of scraping equations as-is, K3 <em>rephrases</em> mathematical content in many styles and perspectives, generates it chunk-by-chunk autoregressively (so it stays a coherent linear document rather than fragmented LaTeX), then verifies fidelity — the rephrasing must not change the math.</p>
+
+    <h3>The scaling law: 2.5× per compute unit</h3>
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>A scaling law says validation loss falls as a power law in compute: \(L \approx a\,C^{-b}\). Plot loss against FLOPs on log-log axes and every lab's models slide down the same kind of straight line. Kimi K3 achieves approximately a <strong>2.5× improvement in scaling efficiency over Kimi K2</strong>: to reach any given validation loss, K3's recipe needs about <strong>2.5× less compute</strong>. Nothing about physics changed — the slope of the line did.</p>
+    </div>
+    <p>The scaling-law study behind that number was not a single run. It involved:</p>
+    <ul>
+      <li>retuning <strong>batch size</strong>, <strong>learning rate</strong>, the <strong>tokens-per-parameter ratio (TPP)</strong>, and <strong>model shape</strong>;</li>
+      <li>evaluating on <strong>held-out out-of-distribution (OOD) validation data</strong>;</li>
+      <li>comparing <strong>cosine decay vs Warmup-Stable-Decay (WSD)</strong> schedules head-to-head.</li>
+    </ul>
+
+    <div class="grid3">
+      <div class="statcard"><div class="big" style="color:var(--blue-deep)">~2.5×</div><div class="sub">scaling efficiency vs K2</div><p style="margin:10px 0 0;font-size:14.5px;color:var(--ink-2)">The same validation loss for roughly 2.5× less training compute — the headline return on retuning.</p></div>
+      <div class="statcard"><div class="big" style="color:var(--amber-deep)">1%</div><div class="sub">linear warmup</div><p style="margin:10px 0 0;font-size:14.5px;color:var(--ink-2)">A brief ramp at the start of training; the remaining 99% of steps ride the cosine decay.</p></div>
+      <div class="statcard"><div class="big" style="color:var(--violet)">8K → 64K</div><div class="sub">context during pre-training</div><p style="margin:10px 0 0;font-size:14.5px;color:var(--ink-2)">Length grows once more in the cooldown phases (Ch. 13) — long context is a late-stage skill.</p></div>
+    </div>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Two terms from that list deserve unpacking. <strong>Tokens-per-parameter (TPP)</strong> is how many training tokens the model consumes per weight — a small model and a giant model have different "ideal diets", which is exactly why it must be retuned when shape changes. <strong>Held-out OOD validation data</strong> is evaluation data from distributions the models never trained on ("out of distribution"); scoring the scaling law on such data is what stops the study from just re-measuring how well each candidate fits its own training set.</p>
+    </div>
+
+    <div class="demo" id="demo-scaling">
+      <div class="demo-head"><span class="dot"></span><span class="t">2.5× compute efficiency, drawn</span><span class="hint">hover for both losses</span></div>
+      <div class="demo-body cols">
+        <div class="stage">
+          <svg id="scalingPlot" class="plot" role="img" aria-label="Log-log chart of two power-law loss curves where the Kimi K3 curve reaches each loss level with 2.5 times less compute"></svg>
+          <div class="legend" style="margin-top:8px">
+            <span class="k"><span class="line-sw" style="background:#2a78d6"></span>Kimi K3 recipe</span>
+            <span class="k"><span class="line-sw" style="background:#898781"></span>Kimi K2 recipe</span>
+            <span class="k"><span class="line-sw" style="background:#eda100"></span>fixed target loss</span>
+          </div>
+        </div>
+        <div class="ctrl">
+          <div class="readout">Both curves are pure power laws L = a·C<sup>−b</sup>, plotted log-log.<br><br>The blue curve is calibrated so that <b>every</b> horizontal slice of the chart — any loss you pick — is reached with <b>2.5× less compute</b> on K3 than on K2. The dashed amber line marks one such target; the red arrow spans the compute gap at that loss.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="analogy">
+      <span class="tag">Analogy · two cars, one road</span>
+      <p>K2 and K3 are two cars driving down the same highway from "untrained" toward "low loss". The K3 recipe is simply a more fuel-efficient engine: wherever K2 burns 2.5 liters, K3 burns 1. The destination prices (validation losses) are identical — only the fuel bill changed. That is what "~2.5× scaling efficiency" means: cheaper kilometers, not different cities.</p>
+    </div>
+
+    <h3>Cosine vs WSD — the stubborn finding</h3>
+    <p>Two schedule families dominate large-scale training. Cosine decays the learning rate smoothly along a cosine arc after warmup; WSD holds it constant through a long stable phase, then drops it fast in a short cooldown:</p>
+    <div class="ascii"><span class="c-dim">two LR schedules, same total step budget (schematic)</span>
+
+ COSINE DECAY
+ LR │ <span class="c-b">●●●</span>
+    │     <span class="c-b">●●●</span>          <span class="c-dim">1% linear warmup, then a smooth arc</span>
+    │        <span class="c-b">●●●</span>       <span class="c-dim">that begins decaying early and lands</span>
+    │           <span class="c-b">●●●</span>    <span class="c-dim">near zero exactly at the final step</span>
+    │              <span class="c-b">●●●●●●●●●</span> → 0
+    └──────────────────────────→ steps
+
+ WARMUP-STABLE-DECAY (WSD)
+ LR │ <span class="c-w">■■■■■■■■■■■■■■■■■■■■■■■■</span>╲╲
+    │                           <span class="c-w">╲╲</span>   <span class="c-dim">long flat "stable" plateau at peak LR,</span>
+    │   flat "stable" phase     <span class="c-w">╲╲</span>   <span class="c-dim">then a short, steep cooldown drop</span>
+    │                           <span class="c-w">╲╲</span>
+    └──────────────────────────────<span class="c-w">╲╲</span> → 0</div>
+    <p>The scaling law study found it <strong>consistently favors cosine decay over WSD</strong>. The key insight is subtler than "cosine wins": <em>the two schedules have different optimal hyperparameters</em> — peak LR, batch size, and duration interact with the shape of the decay. Naive comparisons evaluate both schedules under one shared hyperparameter set, which flatters whichever schedule those settings happened to suit. When each schedule is evaluated at its <strong>own optimum</strong>, cosine decay consistently achieves a lower final loss.</p>
+    <div class="warn"><span class="tag">Common misreading</span>
+      The finding does <em>not</em> say WSD is bad, nor that its cooldown phase is useless — WSD remains attractive when you want to fork multiple cooldowns off one long stable run. The claim is narrower: tuned properly, on K3's setup, cosine reaches lower final loss.</div>
+
+    <h3>The training recipe</h3>
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <ul>
+        <li><strong>Optimizer:</strong> Per-Head Muon + weight clipping — carried over from Kimi K2 (Ch. 10).</li>
+        <li><strong>Load balancing:</strong> Quantile Balancing for the 896-expert router (Ch. 09).</li>
+        <li><strong>LR schedule:</strong> cosine decay with a 1% linear warmup.</li>
+        <li><strong>Weight decay:</strong> 0.1.</li>
+        <li><strong>Context length:</strong> starts at 8K, extended to 64K during pre-training (then 256K → 1M in the cooldown phases — Ch. 13).</li>
+      </ul>
+    </div>
+
+    <h3>Native multimodal training</h3>
+    <p>Language and vision are jointly optimized <strong>from the start</strong> — not grafted by attaching a vision encoder onto a finished LLM. Visual and textual tokens are interleaved within a <strong>single next-token prediction objective</strong>: the same loss, the same gradients, the same optimizer states flow through both modalities. This is the training-side half of the MoonViT-V2 story (Ch. 11): the encoder grows up inside the language objective because the objective never excluded vision.</p>
+    <details class="derive lvl lvl-phd"><summary>Researcher · why "different optima" is expected, not surprising</summary><div class="body">
+      <p>A schedule is a function \(\eta(t)\); final loss depends on the whole trajectory, \(L_{\text{final}}(\eta(\cdot))\). Comparing schedules fairly means solving \(\min_{\theta} L\) separately per family, e.g. \(\min_{\eta_{\max}, B} L_{\text{cosine}}(\eta_{\max}, B)\) versus \(\min_{\eta_{\text{stable}}, B} L_{\text{WSD}}(\eta_{\text{stable}}, B)\), where \(B\) is batch size. Under a fixed \((\eta_{\max}, B)\) pair, one family is evaluated near ITS optimum and the other far from its own — the comparison measures hyperparameter transfer error, not schedule quality. The report's procedure — retuning batch size, learning rate, TPP and model shape per schedule, scoring on held-out OOD validation data — removes that confound; cosine still wins, which is why the production recipe ships cosine with 1% warmup.</p>
+    </div></details>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<!-- CH 13 · LONG CONTEXT                                         -->
+<!-- ============================================================ -->
+<section class="chapter" id="ch-longctx" data-title="Long context — 8K to 1M tokens">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 13</span><span>Training · long context</span></div>
+    <h2 class="chap-title">Long context: 8K to 1M tokens</h2>
+    <p class="lede">Extending a transformer's context usually means surgery on its position encodings — rescaling RoPE, interpolating frequencies. Kimi K3 reaches 1M tokens with none of that: a four-stage curriculum, ruthless data cleaning, and synthetic exams that force attention to span the whole window.</p>
+  </div>
+
+  <div class="prose">
+    <h3>The four-stage curriculum</h3>
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Context length grows in stages, never all at once. K3's ladder:</p>
+      <div class="tblwrap"><table class="data">
+        <thead><tr><th>Stage</th><th>Context length</th><th>Training phase</th></tr></thead>
+        <tbody>
+          <tr><td class="num">1</td><td class="num">8K tokens</td><td>pre-training (start)</td></tr>
+          <tr><td class="num">2</td><td class="num">64K tokens</td><td>pre-training (extended during pre-training)</td></tr>
+          <tr><td class="num">3</td><td class="num">256K tokens</td><td>cooldown phase</td></tr>
+          <tr><td class="num">4</td><td class="num good">1M tokens</td><td>cooldown phase</td></tr>
+        </tbody>
+      </table></div>
+      <p>Most of the compute is spent at short context, where data is abundant; the long stages arrive late and cheap, when the model already knows language and only needs to learn to <em>reach</em> further.</p>
+    </div>
+
+    <div class="ascii"><span class="c-dim">context-length curriculum (Kimi K3)</span>
+
+  stage 1         stage 2         stage 3          stage 4
+ ┌───────┐       ┌───────┐       ┌────────┐       ┌────────┐
+ │  8K   │ ───→  │  64K  │ ───→  │  256K  │ ───→  │   1M   │
+ └───────┘       └───────┘       └────────┘       └────────┘
+ <span class="c-b">pre-training</span>   <span class="c-b">pre-training</span>    <span class="c-w">cooldown phase</span>    <span class="c-w">cooldown phase</span></div>
+
+    <h3>Why no position-encoding modification is needed</h3>
+    <p>Kimi K3 uses <strong>NoPE — No Position Encoding</strong>: no RoPE, no ALiBi anywhere in the MLA layers. So there is nothing to rescale. Position information enters implicitly through the other half of the hybrid:</p>
+    <ul>
+      <li><strong>KDA's recurrent gating and decay</strong> implicitly encode positional information — each state update multiplies by channel-wise retention factors, so a token's influence on the present fades with distance in a learned way;</li>
+      <li><strong>MLA layers</strong>, freed from positional machinery, provide unrestricted global content interaction.</li>
+    </ul>
+    <p>The payoff: the model <strong>extrapolates to 1M tokens without any RoPE rescaling or interpolation</strong>. Full-attention models must interpolate their rotary frequencies at every context jump — a fragile extra step with its own hyperparameters. K3 just… continues training.</p>
+    <details class="derive lvl lvl-phd"><summary>Researcher · where exactly the position lives</summary><div class="body">
+      <p>The report's chunkwise form makes the implicit encoding visible. Within a chunk, token \(i\)'s attention to token \(j\) is weighted by the cumulative decay \(\Lambda[t]_{i,j} = \prod_{r=j}^{i} \beta_r\) (for \(i \ge j\)). Because \(\beta_r \in (e^{-5}, 1)\), this product shrinks monotonically with the distance \(i - j\): recency is encoded as multiplication order, distance as decay depth. The same holds across chunks through the serial state propagation \(S_t = (\text{decay}) \cdot S_{t-1} + \text{write}_t\). A fixed function of position, computed by the recurrence itself — which is why changing the sequence-length budget requires no parameter edits at all.</p>
+    </div></details>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p><strong>Extrapolate vs interpolate.</strong> A RoPE-based full-attention model is trained at, say, 8K positions; asking it to handle position 500,000 means feeding it rotary frequencies it has never seen. The standard workaround is <em>interpolation</em>: rescale (compress) the position values so the far-away tokens land inside the trained range. K3 needs no such trick — there are no positional frequencies to rescale, so the jump from 64K to 1M is a change of data, not of parameters.</p>
+    </div>
+
+    <h3>Long-context data cleaning</h3>
+    <p>Giving a model 1M-token windows means actually finding 1M-token documents worth reading — and long documents are full of junk:</p>
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <ul>
+        <li>near-duplicates of other pages,</li>
+        <li>binary blobs,</li>
+        <li>truncated files,</li>
+        <li>video clips,</li>
+        <li>invalid machine-generated logs.</li>
+      </ul>
+      <p>A model trained on such text learns to imitate junk with perfect confidence over very long spans.</p>
+    </div>
+    <p>The cleaning pipeline runs four passes, each aimed squarely at the junk above:</p>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Cleaning pass</th><th>What it targets</th></tr></thead>
+      <tbody>
+        <tr><td>1 · Exact + fuzzy deduplication</td><td>copies and near-copies of other documents</td></tr>
+        <tr><td>2 · Perceptual hashing over video frames</td><td>duplicated / re-encoded video content hiding inside documents</td></tr>
+        <tr><td>3 · Heuristic + classifier quality filtering</td><td>low-value text and machine-generated log spam</td></tr>
+        <tr><td>4 · Structural validation</td><td>broken files: truncations, binary blobs, malformed structure</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Synthetic long-context data</h3>
+    <div class="lvl lvl-eng"><span class="lvl-tag">Level · engineer</span>
+      <p>Genuinely long, coherent documents are scarce — the natural web mostly writes short. K3 synthesizes long-context training data in two moves:</p>
+      <ol>
+        <li><strong>Carefully permute and concatenate multimodal documents</strong> into long composites;</li>
+        <li><strong>Create sub-tasks solvable ONLY by attending to information scattered across the full 1M-token context</strong> — needle-like questions whose evidence pieces sit far apart, so no local window can answer them.</li>
+      </ol>
+      <p>The second move is the important one: without it, attention quietly degenerates into <em>local patterns</em> — the model learns that everything it needs is nearby, and the long window becomes dead capacity. Tasks that require global reach keep the long-range attention pathways alive and trained.</p>
+    </div>
+
+    <div class="analogy">
+      <span class="tag">Analogy · the librarian and the treasure hunt</span>
+      <p>Long-context training is like running a giant library for one student. First the librarian purges the shelves: misprinted duplicates, corrupted files, random noise masquerading as books (the cleaning pipeline). Then, because full-length epic novels are rare, she binds anthologies out of shorter works (permutation + concatenation) — and writes treasure-hunt exams whose clues are scattered on page 4, page 900, and page 40,000 of the same volume. Only a student who actually reads across the whole book can pass. That exam schedule — 8K, 64K, 256K, then 1M pages — is the curriculum.</p>
+    </div>
+
+    <div class="note"><span class="tag">Where the ladder continues</span>
+      The 1M-token capability is what later lets RL rollouts run million-token agentic trajectories on a few hundred GPUs, and lets serving route sessions whose typical coding input carries a ~400K-token cached prefix. The architecture made 1M possible; this chapter's data work is what made it <em>useful</em>.</div>
+  </div>
+</section>

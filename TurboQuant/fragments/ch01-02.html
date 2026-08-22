@@ -1,0 +1,114 @@
+<!-- ================= CH 01 FOUNDATIONS ================= -->
+<section class="chapter" id="ch-foundations" data-title="Foundations — compression meets geometry">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 01</span><span>Foundations · start here</span></div>
+    <h2 class="chap-title">Compression meets geometry</h2>
+    <p class="lede">Modern AI runs on high-dimensional vectors — and it is drowning in them. TurboQuant is a recipe for shrinking those vectors to a few bits apiece while keeping the one thing that matters: their geometry.</p>
+  </div>
+
+  <div class="prose">
+    <h3>Where all these vectors come from</h3>
+    <p>Three systems generate vectors at industrial scale. <strong>LLM serving:</strong> every weight matrix and activation is a block of vectors; inner products between them <em>are</em> the computation. <strong>The KV cache:</strong> a decoder LLM stores key and value vectors for every token at every layer — memory that grows linearly with context length and becomes the bottleneck for long-context models. <strong>Vector databases:</strong> retrieval-augmented generation and search index millions of embedding vectors and answer nearest-neighbor queries against them.</p>
+
+    <div class="analogy">
+      <span class="tag">Analogy · MP3 for arrows</span>
+      <p>Quantization is lossy compression: like MP3 throws away sound your ear barely hears, a quantizer throws away precision in each coordinate. But there is a catch that audio never had — in AI, what must survive is not the individual values. It is the <strong>geometry</strong>: which vectors point the same way, which are close together.</p>
+    </div>
+
+    <h3>The one thing that must survive</h3>
+    <p>Attention is \(\mathrm{softmax}(QK^{\top}/\sqrt{d})\,V\) — literally millions of inner products per forward pass. Nearest-neighbor search ranks candidates by inner products or distances. So the quality bar is not "is each coordinate approximately right?" but "does the compressed arrow still point the same way relative to every other arrow?" A quantizer can be excellent per-coordinate and still wreck a model if it systematically distorts angles.</p>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>Think of each vector as a compass needle in a very high-dimensional room. MSE asks: "is the reconstructed needle in the same place?" Inner-product fidelity asks: "does it still point toward the same things?" For search and attention, only the second question decides whether anything works.</p>
+    </div>
+
+    <h3>Scalar vs vector quantization</h3>
+    <p>A <em>scalar</em> quantizer maps each real coordinate independently to one of \(2^b\) values (a codebook). A <em>vector</em> quantizer maps whole \(d\)-dimensional vectors to bit strings — potentially exploiting correlations between coordinates. Vector quantization is more powerful in principle (Shannon proved block codes beat scalar ones), but naive VQ needs exponential search over codebooks. The punchline of TurboQuant: after a clever random rotation, an optimal <em>scalar</em> quantizer applied per coordinate achieves near-optimal <em>vector</em> distortion.</p>
+
+    <h3>Online vs offline — why "no training" is a feature</h3>
+    <p><strong>Offline</strong> methods (GPTVQ, AWQ, GPTQ-style pipelines) learn codebooks from calibration data, sometimes with second-order (Hessian) information. Powerful for static model weights — useless when vectors arrive one at a time during generation, as the KV cache does. <strong>Online / data-oblivious</strong> methods apply instantly, access no data, and work identically for the first vector and the billionth. That is the regime this paper targets.</p>
+
+    <details class="derive lvl lvl-eng"><summary>Worked example · quantizing two coordinates by hand</summary><div class="body">
+      <p>Take \(x = (0.9,\; 0.1)\), unit-norm after scaling, and a 1-bit-per-coordinate codebook \(\{-0.5, +0.5\}\). Reconstruction: \(\tilde{x} = (+0.5, -0.5)\) (each coordinate snaps to nearest level).</p>
+      \[ \|x-\tilde{x}\|^2 = (0.9-0.5)^2 + (0.1+0.5)^2 = 0.16+0.36 = 0.52 \]
+      <p>Now query \(y=(1,0)\): true \(\langle y,x\rangle = 0.9\); estimated \(\langle y,\tilde{x}\rangle = 0.5\) — a huge error, and worse, a <b>systematic</b> one: reconstruction levels symmetric around zero shrink big coordinates toward zero, so inner products get biased downward. Watch this exact phenomenon become a theorem in Ch. 06.</p>
+    </div></details>
+
+    <h3>What "near-optimal" will mean numerically</h3>
+    <p>Shannon's source coding theory sets a hard floor on achievable distortion at any bit budget. TurboQuant's reconstruction guarantee lands within a factor of \(\frac{\sqrt{3}\,\pi}{2} \approx 2.72\) of that floor at every bit-width — within \(\approx 1.45\times\) at 1 bit — and inner products obey the same \(4^{-b}\) law through their own constant (Ch. 08–09). The rest of this site shows how a single random rotation makes that possible with nothing but lookup tables.</p>
+  </div>
+</section>
+
+<!-- ================= CH 02 PROBLEM ================= -->
+<section class="chapter" id="ch-problem" data-title="The problem — vector quantization, formalized">
+  <div class="chapter-head reveal">
+    <div class="chap-tag"><span class="no">CH 02</span><span>Setup · definitions &amp; landscape</span></div>
+    <h2 class="chap-title">The problem, formalized</h2>
+    <p class="lede">Four definitions carry the entire paper: a quantizer map, two distortion measures, one unbiasedness constraint, and a worst-case adversarial model. Everything later is either constructing such a map or bounding how good any such map can be.</p>
+  </div>
+
+  <div class="prose">
+    <h3>The map and its inverse</h3>
+    <div class="mathblock">
+      <div class="mtitle">Vector quantizer</div>
+      \[ Q : \mathbb{R}^d \to \{0,1\}^{B}, \qquad B = b\cdot d \]
+      <p class="eq-note"><b>\(b\)</b> is the <b>bit-width</b> — bits spent per coordinate. The dequantizer \(Q^{-1} : \{0,1\}^B \to \mathbb{R}^d\) reconstructs an approximation. Since \(Q\) is not injective, information is destroyed; the art is choosing <em>what</em> to destroy.</p>
+    </div>
+
+    <h3>Two distortions, one constraint</h3>
+    <div class="mathblock">
+      <div class="mtitle">Objectives (expectations over the quantizer's randomness)</div>
+      \[ D_{\mathrm{mse}} := \mathbb{E}_Q\!\left[\bigl\| x - Q^{-1}(Q(x)) \bigr\|_2^2\right] \qquad\qquad D_{\mathrm{prod}} := \mathbb{E}_Q\!\left[\bigl|\, \langle y,x\rangle - \langle y,\, Q^{-1}(Q(x))\rangle \,\bigr|^2\right] \]
+      \[ \text{unbiasedness:}\quad \mathbb{E}_Q\!\left[\langle y,\; Q^{-1}(Q(x))\rangle\right] = \langle y, x\rangle \quad\text{for all } x,y \]
+    </div>
+    <ul>
+      <li><strong>Worst-case inputs:</strong> no distributional assumptions on the data — the bound must hold for <em>every</em> \(x\) (adversarial outliers included). Randomness lives in the quantizer instead.</li>
+      <li><strong>Why unbiasedness is non-negotiable:</strong> a forward pass computes millions of inner products. Zero-mean noise averages out across layers; a biased estimator shifts attention logits coherently — error that compounds rather than washes away.</li>
+      <li><strong>Unit-sphere convention (\(\|x\|_2 = 1\)):</strong> standard and not restrictive — store \(\|x\|\) once in FP32, quantize the direction, rescale on dequantization.</li>
+    </ul>
+
+    <div class="lvl lvl-basic"><span class="lvl-tag">Level · basic</span>
+      <p>The interface is deliberately tiny: a <code>Quant</code> procedure producing bits, and a <code>DeQuant</code> procedure turning bits back into approximate vectors. Any method exposing those two functions can slot into KV-cache compression, weight compression, or search indexes.</p>
+    </div>
+
+    <h3>The landscape TurboQuant enters</h3>
+    <div class="tblwrap"><table class="data">
+      <thead><tr><th>Family</th><th>Representatives</th><th>Mechanism</th><th>Weakness addressed by TurboQuant</th></tr></thead>
+      <tbody>
+        <tr><td>Theory lineage</td><td>Shannon '48/'59, Zador '63, Gersho '79</td><td>Distortion-rate limits; high-resolution theory; lattice VQ</td><td>Limits existed; implementable algorithms matching them did not</td></tr>
+        <tr><td>Offline weight quantization</td><td>GPTQ, AWQ, SmoothQuant, QuIP, GPTVQ</td><td>Hessian/calibration-tuned codebooks</td><td>Heavy preprocessing — unusable online (KV cache, streams)</td></tr>
+        <tr><td>KV cache: architectural</td><td>GQA, MLA, DeepSeek-MoE</td><td>Fewer/shared KV heads</td><td>Requires retraining architecture</td></tr>
+        <tr><td>KV cache: eviction</td><td>H2O, SnapKV, PyramidKV, Scissorhands</td><td>Drop unimportant tokens</td><td>Irreversible information loss; recall degrades</td></tr>
+        <tr><td>KV cache: quantization</td><td>KIVI, KVQuant, WKVQuant, PolarQuant, QJL</td><td>Lower-precision storage</td><td>No formal guarantees (KIVI) or 1-bit-only scope (QJL)</td></tr>
+        <tr><td>Search: product quantization</td><td>PQ (Jégou et al.), OPQ, Sorensen-style LUT scans</td><td>k-means codebooks per sub-vector</td><td>Slow k-means indexing; offline only</td></tr>
+        <tr><td>Search: grid-based</td><td>RabitQ</td><td>Sphere-grid projection + search</td><td>Suboptimal bounds; not vectorizable → slow on GPUs</td></tr>
+      </tbody>
+    </table></div>
+
+    <p>Existing methods face a dilemma: either they are accelerator-friendly and fast but carry suboptimal distortion bounds, or their bounds are better but they cannot run online on real hardware. TurboQuant's claim is to break the dilemma on both ends simultaneously.</p>
+
+    <div class="demo" id="demo-kvmem">
+      <div class="demo-head"><span class="dot"></span><span class="t">The KV-cache memory bill</span><span class="hint">pick a model · drag context</span></div>
+      <div class="demo-body cols">
+        <div class="stage"><canvas id="kvmemCanvas" height="280"></canvas></div>
+        <div class="ctrl">
+          <label class="row"><span class="lab">Model <span class="val" id="kvmemModelVal">7B-class</span></span></label>
+          <div class="seg" id="kvmemModel">
+            <button class="on" data-m="0">7B · 32L × 32H × 128</button>
+            <button data-m="1">70B · 80L × 64H × 128</button>
+          </div>
+          <label class="row"><span class="lab">Context tokens <span class="val" id="kvmemTokVal">128K</span></span><input type="range" id="kvmemTok" min="0" max="100" value="60"></label>
+          <label class="row"><span class="lab">Bits per element <span class="val" id="kvmemBitsVal">16-bit FP16</span></span></label>
+          <div class="seg" id="kvmemBits">
+            <button class="on" data-b="16">FP16</button><button data-b="8">8-bit</button><button data-b="4">4-bit</button><button data-b="2.5">2.5-bit</button><button data-b="2">2-bit</button>
+          </div>
+          <div class="readout" id="kvmemReadout"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="note"><span class="tag">Roadmap</span>
+      Ch. 03 reveals the rotation trick, Ch. 04 builds optimal codebooks, Ch. 05–06 assemble the MSE quantizer and expose its bias, Ch. 07–08 repair bias with QJL, Ch. 09 proves nobody can do much better, and Ch. 10–12 verify everything experimentally. Ch. 13 closes with limits and open directions.
+    </div>
+  </div>
+</section>
